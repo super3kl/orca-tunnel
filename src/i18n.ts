@@ -1,0 +1,322 @@
+/**
+ * Lightweight zero-dependency i18n module for Orca Tunnel (EN / 简体中文).
+ */
+
+export type Locale = 'en' | 'zh-CN'
+
+const EN = {
+  'app.subtitle': 'Self-hosted WebSocket relay',
+  'app.loading': 'Loading Orca Tunnel',
+  'app.switchedLocale': 'Switched language to English',
+
+  'status.stopped': 'Disconnected',
+  'status.starting': 'Starting',
+  'status.connected': 'Connected',
+  'status.reconnecting': 'Reconnecting',
+  'status.error': 'Error',
+
+  'statusBar.off': 'Orca Tunnel: Off',
+  'statusBar.starting': 'Orca Tunnel: Starting',
+  'statusBar.connected': 'Orca Tunnel: Connected',
+  'statusBar.connectedLatency': 'Orca Tunnel: Connected {ms}ms',
+  'statusBar.reconnecting': 'Orca Tunnel: Reconnecting',
+  'statusBar.error': 'Orca Tunnel: Error',
+  'statusBar.tooltip': 'Orca Tunnel: {label} — Click to open status panel',
+  'statusBar.tooltipLatency': 'Orca Tunnel: {label} ({ms}ms) — Click to open status panel',
+
+  'summary.head': 'Orca Tunnel: {label}',
+  'summary.headLatency': 'Orca Tunnel: {label} ({ms}ms)',
+  'summary.sessionsOne': '1 active session',
+  'summary.sessionsMany': '{count} active sessions',
+  'summary.workspaceNote': ' — Switch to a workspace to view the full panel',
+
+  'card.status.title': 'Status',
+  'card.status.desc': 'Connection state and live RTT',
+  'status.latency': 'Latency:',
+  'status.sessions': 'Sessions:',
+  'status.connectedSince': 'Connected',
+  'status.clientEndpoint': 'Client endpoint:',
+  'status.clientEndpointUnset': 'Client endpoint: configure relayHost + serverId',
+  'action.connect': 'Connect',
+  'action.disconnect': 'Disconnect',
+  'action.reconnect': 'Reconnect',
+  'action.testLatency': 'Test latency',
+
+  'card.fleet.title': 'Online nodes',
+  'card.fleet.desc': 'Live machines connected to this relay',
+  'fleet.refresh': 'Refresh',
+  'fleet.refreshing': 'Refreshing...',
+  'fleet.loading': 'Loading online nodes',
+  'fleet.needConfig': 'Configure Relay host and save your Auth token to inspect online nodes.',
+  'fleet.summaryNodes': 'Nodes:',
+  'fleet.summaryUptime': 'VPS uptime:',
+  'fleet.summaryUpdated': 'Updated',
+  'fleet.thisMachine': 'This machine',
+  'fleet.connectedFor': 'Connected {duration}',
+  'fleet.sessionsOne': '1 session',
+  'fleet.sessionsMany': '{count} sessions',
+  'fleet.copyEndpoint': 'Copy address',
+  'fleet.selectedEndpointLabel': 'Client endpoint (select and press ⌘C / Ctrl+C to copy)',
+  'fleet.endpointReady': 'Endpoint ready to copy: {endpoint}',
+  'fleet.dismiss': 'Hide',
+  'fleet.emptyTitle': 'No online nodes',
+  'fleet.emptyDesc': 'No bridges are currently connected to this relay.',
+  'fleet.upgradeTitle': 'Relay server upgrade recommended',
+  'fleet.upgradeBody':
+    'Relay server appears to be v0.1 (/api/servers returned 404). Upgrade the VPS relay to v0.2+ to view online nodes. Existing tunneling continues to work normally.',
+  'fleet.errorTitle': 'Failed to load online nodes',
+  'fleet.errMissingHost': 'Configure Relay host first',
+  'fleet.errMissingToken': 'Save an Auth token first',
+  'fleet.errUnauthorized': 'Authentication failed (check Auth token)',
+  'fleet.errMethodNotAllowed': 'Relay server rejected GET /api/servers (405)',
+  'fleet.errRedirect': 'Relay server returned unexpected redirect ({status})',
+  'fleet.errHttpStatus': 'Relay server returned HTTP {status}',
+  'fleet.errInvalidResponse': 'Relay server returned an invalid fleet payload',
+  'fleet.errTimeout': 'Request to relay server timed out',
+  'fleet.errNetwork': 'Unable to reach relay server',
+
+  'card.settings.title': 'Relay settings',
+  'card.settings.desc': 'Non-secret config stored locally',
+  'settings.relayHost': 'Relay host',
+  'settings.relayHostPlaceholder': 'orca.example.com or orca.example.com:8443',
+  'settings.serverId': 'Server ID',
+  'settings.serverIdPlaceholder': 'unique-per-machine',
+  'settings.localPort': 'Local Orca port',
+  'settings.autoConnect': 'Auto-connect on start',
+  'settings.save': 'Save settings',
+  'settings.reset': 'Reset drafts',
+  'notice.settingsSaved': 'Settings saved',
+  'notice.draftsReset': 'Drafts reset',
+
+  'card.token.title': 'Encrypted token',
+  'card.token.desc': 'Stored in orca.secrets — never echoed back',
+  'token.status': 'Token:',
+  'token.set': 'Set',
+  'token.notSet': 'Not set',
+  'token.inputLabel': 'Auth token',
+  'token.placeholderSet': '•••••••• (enter to replace)',
+  'token.placeholderUnset': '16–256 chars',
+  'token.save': 'Save token',
+  'token.clear': 'Clear token',
+  'notice.enterTokenFirst': 'Enter a token first',
+  'notice.tokenSaved': 'Token saved',
+  'notice.tokenCleared': 'Token cleared',
+
+  'card.pairing.title': 'Pairing helper',
+  'card.pairing.desc': 'Rewrite Orca v:2 pairing links through the relay',
+  'pairing.genDesktop': 'Generate Desktop',
+  'pairing.genMobile': 'Generate Mobile',
+  'pairing.inputLabel': 'Paste pairing link or code',
+  'pairing.rewrite': 'Rewrite pairing',
+  'pairing.outputLabel': 'Rewritten pairing URL',
+  'notice.desktopPairingReady': 'Desktop pairing link ready',
+  'notice.mobilePairingReady': 'Mobile pairing link ready',
+  'notice.rewroteEndpoint': 'Rewrote endpoint → {endpoint}',
+
+  'card.logs.title': 'Redacted logs',
+  'card.logs.desc': 'Secrets are stripped before display',
+  'logs.clear': 'Clear logs',
+  'logs.label': 'Logs',
+  'logs.empty': '(empty)',
+
+  'worker.invalidToken': 'Invalid token (16-256 chars of A-Za-z0-9._~-)',
+  'worker.configureFirst': 'Configure relayHost and serverId first'
+} as const
+
+export type MessageKey = keyof typeof EN
+
+const ZH_CN: Record<MessageKey, string> = {
+  'app.subtitle': '自托管 WebSocket 中继',
+  'app.loading': '正在加载 Orca Tunnel',
+  'app.switchedLocale': '已切换为简体中文',
+
+  'status.stopped': '已断开',
+  'status.starting': '连接中',
+  'status.connected': '已连接',
+  'status.reconnecting': '重连中',
+  'status.error': '错误',
+
+  'statusBar.off': 'Orca Tunnel：未连接',
+  'statusBar.starting': 'Orca Tunnel：连接中',
+  'statusBar.connected': 'Orca Tunnel：已连接',
+  'statusBar.connectedLatency': 'Orca Tunnel：已连接 {ms}ms',
+  'statusBar.reconnecting': 'Orca Tunnel：重连中',
+  'statusBar.error': 'Orca Tunnel：错误',
+  'statusBar.tooltip': 'Orca Tunnel：{label} — 点击打开状态面板',
+  'statusBar.tooltipLatency': 'Orca Tunnel：{label} ({ms}ms) — 点击打开状态面板',
+
+  'summary.head': 'Orca Tunnel：{label}',
+  'summary.headLatency': 'Orca Tunnel：{label} ({ms}ms)',
+  'summary.sessionsOne': '1 个活跃会话',
+  'summary.sessionsMany': '{count} 个活跃会话',
+  'summary.workspaceNote': ' — 请先切换到任意工作区以查看完整面板',
+
+  'card.status.title': '连接状态',
+  'card.status.desc': '隧道连接状态与实时延迟',
+  'status.latency': '延迟：',
+  'status.sessions': '活跃会话：',
+  'status.connectedSince': '连接于',
+  'status.clientEndpoint': '客户端接入地址：',
+  'status.clientEndpointUnset': '客户端接入地址：请先配置中继主机与节点 ID',
+  'action.connect': '连接',
+  'action.disconnect': '断开',
+  'action.reconnect': '重连',
+  'action.testLatency': '测速',
+
+  'card.fleet.title': 'Relay 在线节点总览',
+  'card.fleet.desc': '当前连接到此中继服务器的在线节点',
+  'fleet.refresh': '刷新',
+  'fleet.refreshing': '刷新中...',
+  'fleet.loading': '正在加载在线节点',
+  'fleet.needConfig': '请先配置中继主机并保存认证令牌，即可查看多机在线总览。',
+  'fleet.summaryNodes': '在线节点：',
+  'fleet.summaryUptime': 'VPS 运行时长：',
+  'fleet.summaryUpdated': '最后刷新',
+  'fleet.thisMachine': '本机',
+  'fleet.connectedFor': '已连接 {duration}',
+  'fleet.sessionsOne': '1 个活跃会话',
+  'fleet.sessionsMany': '{count} 个活跃会话',
+  'fleet.copyEndpoint': '复制地址',
+  'fleet.selectedEndpointLabel': '客户端接入地址（选中后按 ⌘C / Ctrl+C 复制）',
+  'fleet.endpointReady': '已准备好复制接入地址：{endpoint}',
+  'fleet.dismiss': '收起',
+  'fleet.emptyTitle': '暂无在线节点',
+  'fleet.emptyDesc': '当前没有机器桥接到此中继服务器。',
+  'fleet.upgradeTitle': '建议升级中继服务端',
+  'fleet.upgradeBody':
+    '服务端版本较旧（v0.1），升级 VPS 中转服务至 v0.2+ 后可查看多机在线总览。现有隧道桥接不受影响。',
+  'fleet.errorTitle': '获取在线节点失败',
+  'fleet.errMissingHost': '请先配置中继主机',
+  'fleet.errMissingToken': '请先保存认证令牌',
+  'fleet.errUnauthorized': '鉴权失败，请检查认证令牌',
+  'fleet.errMethodNotAllowed': '中继服务端拒绝了 GET /api/servers 请求（405）',
+  'fleet.errRedirect': '中继服务端返回了异常重定向（HTTP {status}）',
+  'fleet.errHttpStatus': '中继服务端返回异常状态码（HTTP {status}）',
+  'fleet.errInvalidResponse': '中继服务端返回的节点总览数据格式无效',
+  'fleet.errTimeout': '请求中继服务端超时',
+  'fleet.errNetwork': '无法连接到中继服务端',
+
+  'card.settings.title': '中继配置',
+  'card.settings.desc': '保存在本地的非敏感配置',
+  'settings.relayHost': '中继主机',
+  'settings.relayHostPlaceholder': 'orca.example.com 或 orca.example.com:8443',
+  'settings.serverId': '节点 ID',
+  'settings.serverIdPlaceholder': '每台机器唯一标识',
+  'settings.localPort': '本地 Orca 端口',
+  'settings.autoConnect': '启动时自动连接',
+  'settings.save': '保存配置',
+  'settings.reset': '重置草稿',
+  'notice.settingsSaved': '配置已保存',
+  'notice.draftsReset': '已重置草稿',
+
+  'card.token.title': '加密令牌',
+  'card.token.desc': '加密保存在 orca.secrets 中，绝不回显',
+  'token.status': '令牌状态：',
+  'token.set': '已设置',
+  'token.notSet': '未设置',
+  'token.inputLabel': '认证令牌',
+  'token.placeholderSet': '••••••••（输入以替换）',
+  'token.placeholderUnset': '16–256 位字符',
+  'token.save': '保存令牌',
+  'token.clear': '清除令牌',
+  'notice.enterTokenFirst': '请先输入认证令牌',
+  'notice.tokenSaved': '令牌已保存',
+  'notice.tokenCleared': '令牌已清除',
+
+  'card.pairing.title': '配对助手',
+  'card.pairing.desc': '将 Orca v:2 配对链接改写为通过中继访问',
+  'pairing.genDesktop': '生成桌面配对码',
+  'pairing.genMobile': '生成移动端配对码',
+  'pairing.inputLabel': '粘贴配对链接或配对码',
+  'pairing.rewrite': '改写配对链接',
+  'pairing.outputLabel': '改写后的配对链接',
+  'notice.desktopPairingReady': '桌面端配对链接已生成',
+  'notice.mobilePairingReady': '移动端配对链接已生成',
+  'notice.rewroteEndpoint': '已改写接入地址 → {endpoint}',
+
+  'card.logs.title': '脱敏日志',
+  'card.logs.desc': '展示前已自动清除敏感信息',
+  'logs.clear': '清空日志',
+  'logs.label': '日志',
+  'logs.empty': '（暂无日志）',
+
+  'worker.invalidToken': '令牌格式无效（需为 16–256 位 A-Za-z0-9._~- 字符）',
+  'worker.configureFirst': '请先配置中继主机与节点 ID'
+}
+
+const DICTIONARIES: Record<Locale, Record<MessageKey, string>> = {
+  en: EN,
+  'zh-CN': ZH_CN
+}
+
+export function normalizeLocale(input: unknown): Locale | undefined {
+  if (typeof input !== 'string') return undefined
+  const cleaned = input.trim().split(/[.@]/)[0]?.replace(/_/g, '-').toLowerCase() ?? ''
+  if (!cleaned) return undefined
+  if (cleaned === 'zh' || cleaned === 'zh-cn' || cleaned.startsWith('zh-')) return 'zh-CN'
+  if (cleaned === 'en' || cleaned.startsWith('en-')) return 'en'
+  return undefined
+}
+
+export function detectSystemLocale(hint?: string): Locale {
+  const fromHint = normalizeLocale(hint)
+  if (fromHint) return fromHint
+  try {
+    const envLang =
+      typeof process !== 'undefined' && process?.env
+        ? process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG
+        : undefined
+    const fromEnv = normalizeLocale(envLang)
+    if (fromEnv) return fromEnv
+  } catch {
+    // ignore in restricted runtimes
+  }
+  try {
+    const resolved = Intl.DateTimeFormat().resolvedOptions().locale
+    const fromIntl = normalizeLocale(resolved)
+    if (fromIntl) return fromIntl
+  } catch {
+    // ignore
+  }
+  return 'en'
+}
+
+export function resolveLocale(configured?: Locale | string | null, hint?: string): Locale {
+  return normalizeLocale(configured) ?? detectSystemLocale(hint)
+}
+
+export function t(
+  locale: Locale,
+  key: MessageKey,
+  params?: Record<string, string | number>
+): string {
+  const template = DICTIONARIES[locale]?.[key] ?? EN[key]
+  if (!params) return template
+  return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, name: string) =>
+    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : `{${name}}`
+  )
+}
+
+export function formatDuration(ms: number, locale: Locale): string {
+  const safe = Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0
+  const days = Math.floor(safe / 86_400)
+  const hours = Math.floor((safe % 86_400) / 3600)
+  const minutes = Math.floor((safe % 3600) / 60)
+  const seconds = safe % 60
+
+  if (locale === 'zh-CN') {
+    if (days > 0) return hours > 0 ? `${days}天${hours}小时` : `${days}天`
+    if (hours > 0) return minutes > 0 ? `${hours}小时${minutes}分` : `${hours}小时`
+    if (minutes > 0) return `${minutes}分钟`
+    return `${seconds}秒`
+  }
+
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`
+  if (minutes > 0) return `${minutes}m`
+  return `${seconds}s`
+}
+
+export function formatSessionCount(count: number, locale: Locale): string {
+  return count === 1 ? t(locale, 'fleet.sessionsOne') : t(locale, 'fleet.sessionsMany', { count })
+}

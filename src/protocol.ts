@@ -1,6 +1,9 @@
-// Shared config, status, pairing result, and typed panel <-> worker RPC / post messages.
+// Shared config, status, pairing result, fleet overview, and typed panel <-> worker RPC / post messages.
 
+import { normalizeLocale, t, type Locale } from './i18n.ts'
 import { validateServerId } from './wire.mjs'
+
+export type { Locale }
 
 export type BridgeStatus = 'stopped' | 'starting' | 'connected' | 'reconnecting' | 'error'
 
@@ -18,11 +21,39 @@ export type RelayConfig = {
   /** App-level ping interval in ms. */
   heartbeatIntervalMs: number
   /**
-   * Allow plaintext `ws://` only for loopback hosts.
-   * Public hosts MUST use `wss://`.
+   * Allow plaintext `ws://` / `http://` only for loopback hosts.
+   * Public hosts MUST use `wss://` / `https://`.
    */
   allowInsecureLoopback?: boolean
+  /** UI & status bar language override; auto-detected when unset. */
+  locale?: Locale
 }
+
+export type FleetServerNode = {
+  serverId: string
+  connectedAt: number
+  lastSeenAt: number
+  activeSessions: number
+  endpoint: string | null
+}
+
+export type FleetSnapshot = {
+  ok: true
+  serverTime: number
+  uptimeMs: number
+  servers: FleetServerNode[]
+  fetchedAt: number
+}
+
+export type FleetErrorResult = {
+  ok: false
+  error: string
+  fetchedAt: number
+  serverUpgradeRequired?: boolean
+  statusCode?: number
+}
+
+export type FleetResult = FleetSnapshot | FleetErrorResult
 
 export type LogEntry = {
   at: number
@@ -40,6 +71,7 @@ export type BridgeState = {
   lastError: string | null
   clientEndpoint: string | null
   logs: LogEntry[]
+  fleet?: FleetResult | null
 }
 
 export type PairingResult = {
@@ -250,6 +282,54 @@ export function bridgeUrlFor(config: RelayConfig): string {
   return `${scheme}://${auth.host}/_bridge`
 }
 
+/**
+ * Build the authenticated fleet overview endpoint URL.
+ * Always uses `https://`, except loopback hosts when `allowInsecureLoopback` is enabled.
+ */
+export function fleetApiUrlFor(
+  config: Pick<RelayConfig, 'relayHost' | 'allowInsecureLoopback'>
+): string {
+  const auth = parseRelayAuthority(config.relayHost)
+  if (!auth.ok) throw new Error(auth.error)
+  const loopback = isLoopbackHostname(auth.hostname)
+  const allowInsecure = Boolean(config.allowInsecureLoopback) && loopback
+  const scheme = allowInsecure ? 'http' : 'https'
+  return `${scheme}://${auth.host}/api/servers`
+}
+
+/**
+ * Defense-in-depth URL guard before attaching `Authorization: Bearer` headers.
+ * Never permits plaintext `http://` to any non-loopback host.
+ */
+export function assertFleetApiUrl(url: string, allowInsecureLoopback = false): string {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new Error('Invalid fleet API URL')
+  }
+  if (parsed.protocol === 'http:') {
+    if (!isLoopbackHostname(parsed.hostname)) {
+      throw new Error('Plaintext http:// is only allowed for loopback hosts')
+    }
+    if (!allowInsecureLoopback) {
+      throw new Error('allowInsecureLoopback is required for http:// loopback')
+    }
+  } else if (parsed.protocol !== 'https:') {
+    throw new Error('Fleet API URL must use https:// (or http:// loopback in tests)')
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Fleet API URL must not contain credentials')
+  }
+  if (parsed.search || parsed.hash || url.includes('token=')) {
+    throw new Error('Fleet API URL must not contain query, fragment, or token')
+  }
+  if (parsed.pathname !== '/api/servers') {
+    throw new Error('Fleet API URL path must be /api/servers')
+  }
+  return parsed.toString()
+}
+
 export function normalizeConfig(input: Partial<RelayConfig> | null | undefined, fallbackServerId = ''): RelayConfig {
   const base = { ...DEFAULT_CONFIG, ...(input ?? {}) }
   let relayHost = typeof base.relayHost === 'string' ? base.relayHost.trim() : ''
@@ -274,6 +354,7 @@ export function normalizeConfig(input: Partial<RelayConfig> | null | undefined, 
     base.heartbeatIntervalMs >= 1000
       ? Math.min(Math.floor(base.heartbeatIntervalMs), 300_000)
       : DEFAULT_CONFIG.heartbeatIntervalMs
+  const locale = normalizeLocale(base.locale)
   return {
     relayHost,
     serverId,
@@ -281,23 +362,24 @@ export function normalizeConfig(input: Partial<RelayConfig> | null | undefined, 
     localOrcaPath: normalizeLocalPath(base.localOrcaPath),
     autoConnect: Boolean(base.autoConnect),
     heartbeatIntervalMs,
-    allowInsecureLoopback: Boolean(base.allowInsecureLoopback)
+    allowInsecureLoopback: Boolean(base.allowInsecureLoopback),
+    ...(locale ? { locale } : {})
   }
 }
 
-export function statusLabel(status: BridgeStatus): string {
+export function statusLabel(status: BridgeStatus, locale: Locale = 'en'): string {
   switch (status) {
     case 'starting':
-      return 'Starting'
+      return t(locale, 'status.starting')
     case 'connected':
-      return 'Connected'
+      return t(locale, 'status.connected')
     case 'reconnecting':
-      return 'Reconnecting'
+      return t(locale, 'status.reconnecting')
     case 'error':
-      return 'Error'
+      return t(locale, 'status.error')
     case 'stopped':
     default:
-      return 'Disconnected'
+      return t(locale, 'status.stopped')
   }
 }
 
@@ -326,6 +408,7 @@ declare module 'orca' {
       output: PairingResult
     }
     'orcaTunnel.clearLogs': { output: BridgeState }
+    'orcaTunnel.fetchFleet': { output: FleetResult }
   }
 
   interface PluginPanelEvents {

@@ -295,12 +295,160 @@ test('/health privacy — no bridges, serverIds, or tokens', async () => {
     const res = await fetch(`http://${addr.host}:${addr.port}/health`)
     assert.equal(res.status, 200)
     const body = await res.json()
-    assert.deepEqual(body, { ok: true, version: '0.1.0' })
+    assert.deepEqual(body, { ok: true, version: '0.2.0' })
     const text = JSON.stringify(body)
     assert.equal(text.includes(TOKEN), false)
     assert.equal(text.includes(SERVER_ID), false)
     assert.equal(text.includes('bridge'), false)
+    assert.equal(text.includes('servers'), false)
     bridge.close()
+  })
+})
+
+test('GET /api/servers rejects missing, malformed, or wrong Bearer token with 401 no-store', async () => {
+  await withServer({}, async (_relay, addr) => {
+    const baseUrl = `http://${addr.host}:${addr.port}/api/servers`
+
+    // Missing Authorization header
+    const r1 = await fetch(baseUrl)
+    assert.equal(r1.status, 401)
+    assert.equal(r1.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(await r1.json(), { ok: false, error: 'unauthorized' })
+
+    // Wrong token
+    const r2 = await fetch(baseUrl, {
+      headers: { Authorization: 'Bearer wrong-token-000000000000000' }
+    })
+    assert.equal(r2.status, 401)
+    assert.equal(r2.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(await r2.json(), { ok: false, error: 'unauthorized' })
+
+    // Non-Bearer scheme
+    const r3 = await fetch(baseUrl, {
+      headers: { Authorization: `Basic ${Buffer.from(TOKEN).toString('base64')}` }
+    })
+    assert.equal(r3.status, 401)
+    assert.equal(r3.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(await r3.json(), { ok: false, error: 'unauthorized' })
+  })
+})
+
+test('/api/servers rejects non-GET methods with 405 Method Not Allowed', async () => {
+  await withServer({}, async (_relay, addr) => {
+    const baseUrl = `http://${addr.host}:${addr.port}/api/servers`
+    for (const method of ['POST', 'PUT', 'DELETE']) {
+      const res = await fetch(baseUrl, {
+        method,
+        headers: { Authorization: `Bearer ${TOKEN}` }
+      })
+      assert.equal(res.status, 405, `expected 405 for ${method}`)
+      assert.equal(res.headers.get('allow'), 'GET')
+      assert.equal(res.headers.get('cache-control'), 'no-store')
+      assert.deepEqual(await res.json(), { ok: false, error: 'method not allowed' })
+    }
+  })
+})
+
+test('GET /api/servers lists sorted online nodes with connectedAt, lastSeenAt, activeSessions, and removes on disconnect', async () => {
+  await withServer({ maxConnectionsPerServer: 4 }, async (_relay, addr, track) => {
+    const apiUrl = `http://${addr.host}:${addr.port}/api/servers`
+    const headers = {
+      Authorization: `Bearer ${TOKEN}`,
+      Host: 'untrusted.invalid'
+    }
+
+    // Initially empty
+    const emptyRes = await fetch(apiUrl, { headers })
+    assert.equal(emptyRes.status, 200)
+    assert.equal(emptyRes.headers.get('cache-control'), 'no-store')
+    const emptyBody = await emptyRes.json()
+    assert.equal(emptyBody.ok, true)
+    assert.equal(typeof emptyBody.serverTime, 'number')
+    assert.equal(typeof emptyBody.uptimeMs, 'number')
+    assert.ok(emptyBody.uptimeMs >= 0)
+    assert.deepEqual(emptyBody.servers, [])
+    // Must not reflect untrusted Host header or leak token
+    const emptyText = JSON.stringify(emptyBody)
+    assert.equal(emptyText.includes('untrusted.invalid'), false)
+    assert.equal(emptyText.includes(TOKEN), false)
+
+    // Connect three bridges out of lexicographical order
+    const ids = ['zeta-node', 'alpha-node', 'mid-node']
+    /** @type {Record<string, import('ws').WebSocket>} */
+    const bridges = {}
+    for (const id of ids) {
+      const ws = await openWs(`ws://${addr.host}:${addr.port}/_bridge`, track)
+      ws.send(JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: id }))
+      const authOk = JSON.parse((await onceMessage(ws)).data.toString('utf8'))
+      assert.equal(authOk.type, 'auth_ok')
+      bridges[id] = ws
+    }
+
+    // Open 2 client sessions against alpha-node
+    const c1 = await openWs(`ws://${addr.host}:${addr.port}/s/alpha-node`, track)
+    await onceMessage(bridges['alpha-node'])
+    const c2 = await openWs(`ws://${addr.host}:${addr.port}/s/alpha-node`, track)
+    await onceMessage(bridges['alpha-node'])
+
+    const res1 = await fetch(apiUrl, { headers })
+    assert.equal(res1.status, 200)
+    const body1 = await res1.json()
+    assert.deepEqual(
+      body1.servers.map((s) => s.serverId),
+      ['alpha-node', 'mid-node', 'zeta-node']
+    )
+    const alpha1 = body1.servers[0]
+    assert.equal(alpha1.activeSessions, 2)
+    assert.equal(typeof alpha1.connectedAt, 'number')
+    assert.equal(typeof alpha1.lastSeenAt, 'number')
+    assert.ok(alpha1.lastSeenAt >= alpha1.connectedAt)
+    // Verify strictly minimal schema (no IP, no token, no host)
+    assert.deepEqual(
+      Object.keys(alpha1).sort(),
+      ['activeSessions', 'connectedAt', 'lastSeenAt', 'serverId']
+    )
+
+    // Wait briefly and send an app-level ping frame on mid-node -> lastSeenAt advances
+    const midBefore = body1.servers[1].lastSeenAt
+    await new Promise((r) => setTimeout(r, 25))
+    bridges['mid-node'].send(encodeEnvelope(makePingHeader(Date.now())))
+    await onceMessage(bridges['mid-node'])
+
+    // Close one client on alpha-node -> activeSessions drops to 1
+    const c1ClosedOnBridge = onceMessage(bridges['alpha-node'])
+    c1.close()
+    await c1ClosedOnBridge
+
+    // Disconnect zeta-node -> immediately removed from list
+    const zetaClosed = onceClose(bridges['zeta-node'])
+    bridges['zeta-node'].close()
+    await zetaClosed
+    await new Promise((r) => setTimeout(r, 15))
+
+    const res2 = await fetch(apiUrl, { headers })
+    assert.equal(res2.status, 200)
+    const body2 = await res2.json()
+    assert.deepEqual(
+      body2.servers.map((s) => s.serverId),
+      ['alpha-node', 'mid-node']
+    )
+    assert.equal(body2.servers[0].activeSessions, 1)
+    assert.ok(
+      body2.servers[1].lastSeenAt > midBefore,
+      `expected lastSeenAt (${body2.servers[1].lastSeenAt}) > ${midBefore}`
+    )
+
+    // /health still exposes zero serverIds while bridges are connected
+    const healthRes = await fetch(`http://${addr.host}:${addr.port}/health`)
+    const healthBody = await healthRes.json()
+    assert.deepEqual(healthBody, { ok: true, version: '0.2.0' })
+    const healthText = JSON.stringify(healthBody)
+    assert.equal(healthText.includes('alpha-node'), false)
+    assert.equal(healthText.includes('mid-node'), false)
+
+    c2.close()
+    bridges['alpha-node'].close()
+    bridges['mid-node'].close()
   })
 })
 

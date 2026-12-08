@@ -14,11 +14,14 @@ import {
   rewritePairingEndpoint
 } from './pairing.ts'
 import {
+  assertFleetApiUrl,
   bridgeUrlFor,
+  fleetApiUrlFor,
   isLoopbackHostname,
   normalizeConfig,
   parseRelayAuthority
 } from './protocol.ts'
+import { formatDuration, normalizeLocale, resolveLocale } from './i18n.ts'
 import { CLOSE, decodeEnvelope, encodeEnvelope, truncateCloseReason, WIRE_VERSION } from './wire.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -1873,5 +1876,297 @@ test('F11: deactivate during pending storage.get registers nothing', async () =>
     }
   )
   await worker.deactivate().catch(() => {})
+})
+
+test('v0.2 fetchFleet succeeds against live loopback relay and updates BridgeState.fleet', async () => {
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const sockets: InstanceType<typeof WebSocket>[] = []
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    // Authenticate two bridges out of order
+    for (const id of ['node-z', 'node-a']) {
+      const ws = new WebSocket(`ws://${addr.host}:${addr.port}/_bridge`)
+      sockets.push(ws)
+      await onceOpen(ws)
+      ws.send(JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: id }))
+      const reply = JSON.parse((await onceMessage(ws)).data.toString('utf8')) as { type: string }
+      assert.equal(reply.type, 'auth_ok')
+    }
+
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: `${addr.host}:${addr.port}`,
+      serverId: 'node-a',
+      allowInsecureLoopback: true
+    })
+
+    const fleet = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(fleet.ok, true)
+    if (!fleet.ok) return
+    assert.deepEqual(
+      fleet.servers.map((s) => s.serverId),
+      ['node-a', 'node-z']
+    )
+    assert.equal(fleet.servers[0]?.endpoint, `wss://${addr.host}:${addr.port}/s/node-a`)
+    assert.equal(fleet.servers[1]?.endpoint, `wss://${addr.host}:${addr.port}/s/node-z`)
+    assert.ok(fleet.uptimeMs >= 0)
+    assert.equal(JSON.stringify(fleet).includes(TOKEN), false)
+
+    const state = await worker.request('orcaTunnel.getState')
+    assert.equal(state.fleet?.ok, true)
+    if (state.fleet?.ok) {
+      assert.equal(state.fleet.servers.length, 2)
+    }
+  } finally {
+    for (const s of sockets) {
+      try {
+        s.terminate()
+      } catch {
+        /* ignore */
+      }
+    }
+    await worker.deactivate()
+    await relay.close()
+  }
+})
+
+test('v0.2 fetchFleet refuses plaintext http:// for non-loopback hosts and enforces https://', async () => {
+  // Direct URL guard checks
+  assert.throws(
+    () => assertFleetApiUrl('http://relay.example.com/api/servers', true),
+    /Plaintext http:\/\/ is only allowed for loopback/i
+  )
+  assert.throws(
+    () => assertFleetApiUrl('http://127.evil.example.com/api/servers', true),
+    /Plaintext http:\/\/ is only allowed for loopback/i
+  )
+  assert.throws(
+    () => assertFleetApiUrl('http://127.0.0.1:8787/api/servers', false),
+    /allowInsecureLoopback is required/i
+  )
+  assert.equal(
+    assertFleetApiUrl('http://127.0.0.1:8787/api/servers', true),
+    'http://127.0.0.1:8787/api/servers'
+  )
+  assert.equal(
+    assertFleetApiUrl('http://[::1]:8787/api/servers', true),
+    'http://[::1]:8787/api/servers'
+  )
+
+  // Non-loopback host ALWAYS builds https:// even when allowInsecureLoopback is true
+  assert.equal(
+    fleetApiUrlFor({ relayHost: 'relay.example.com', allowInsecureLoopback: true }),
+    'https://relay.example.com/api/servers'
+  )
+  assert.equal(
+    fleetApiUrlFor({ relayHost: '127.evil.example.com', allowInsecureLoopback: true }),
+    'https://127.evil.example.com/api/servers'
+  )
+
+  const seenUrls: string[] = []
+  const seenHeaders: unknown[] = []
+  setWorkerOptions({
+    fetchImpl: async (input, init) => {
+      seenUrls.push(String(input))
+      seenHeaders.push(init?.headers)
+      return new Response(
+        JSON.stringify({ ok: true, serverTime: 1000, uptimeMs: 500, servers: [] }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: 'relay.example.com',
+      serverId: 'desk-1',
+      allowInsecureLoopback: true
+    })
+    const res = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(res.ok, true)
+    assert.deepEqual(seenUrls, ['https://relay.example.com/api/servers'])
+    assert.equal(
+      (seenHeaders[0] as Record<string, string>)?.Authorization,
+      `Bearer ${TOKEN}`
+    )
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('v0.2 fetchFleet redacts secrets from errors, enforces timeout, and validates JSON shape', async () => {
+  let mode: 'throw-secret' | 'timeout' | 'bad-json' = 'throw-secret'
+  setWorkerOptions({
+    fleetTimeoutMs: 40,
+    fetchImpl: async (_input, init) => {
+      if (mode === 'throw-secret') {
+        throw new Error(`connect failed Authorization: Bearer ${TOKEN}`)
+      }
+      if (mode === 'timeout') {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted')
+            err.name = 'AbortError'
+            reject(err)
+          })
+        })
+      }
+      return new Response(JSON.stringify({ ok: true, servers: 'not-an-array' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: 'relay.example.com',
+      serverId: 'desk-1',
+      locale: 'en'
+    })
+
+    // 1. Secret redaction in error message
+    mode = 'throw-secret'
+    const r1 = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(r1.ok, false)
+    if (!r1.ok) {
+      assert.equal(r1.error.includes(TOKEN), false)
+      assert.match(r1.error, /\[REDACTED\]/)
+    }
+
+    // 2. Timeout via AbortController
+    mode = 'timeout'
+    const r2 = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(r2.ok, false)
+    if (!r2.ok) {
+      assert.match(r2.error, /timed out/i)
+    }
+
+    // 3. Invalid JSON payload shape
+    mode = 'bad-json'
+    const r3 = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(r3.ok, false)
+    if (!r3.ok) {
+      assert.match(r3.error, /invalid fleet payload/i)
+    }
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('v0.2 fetchFleet gracefully degrades on v0.1 server 404 without breaking bridge state', async () => {
+  setWorkerOptions({
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ ok: false, error: 'not found' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' }
+      })
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: 'relay.example.com',
+      serverId: 'desk-1',
+      locale: 'zh-CN'
+    })
+    const res = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(res.ok, false)
+    if (!res.ok) {
+      assert.equal(res.serverUpgradeRequired, true)
+      assert.equal(res.statusCode, 404)
+      assert.match(res.error, /v0\.1|v0\.2\+/)
+    }
+    const state = await worker.request('orcaTunnel.getState')
+    assert.equal(state.status, 'stopped')
+    assert.equal(state.lastError, null)
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('v0.2 locale switching persists to storage and updates status bar & command labels in EN and zh-CN', async () => {
+  // Unit sanity on i18n helpers
+  assert.equal(normalizeLocale('zh_CN.UTF-8'), 'zh-CN')
+  assert.equal(normalizeLocale('zh-Hans'), 'zh-CN')
+  assert.equal(normalizeLocale('en_US.UTF-8'), 'en')
+  assert.equal(resolveLocale(undefined, 'zh-CN'), 'zh-CN')
+  assert.equal(resolveLocale('en', 'zh-CN'), 'en')
+  assert.equal(formatDuration(3_720_000, 'en'), '1h 2m')
+  assert.equal(formatDuration(3_720_000, 'zh-CN'), '1小时2分')
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  setWorkerOptions({ systemLocale: 'en-US' })
+  const worker1 = await mountWorker(main, { host })
+  try {
+    // Default EN
+    assert.equal(await worker1.command('orca-tunnel.disconnect'), 'Disconnected')
+    const enStatusCalls = host.callsOf('statusBar.update') as Array<{
+      text?: string
+      tooltip?: string
+    }>
+    const lastEn = enStatusCalls[enStatusCalls.length - 1]
+    assert.equal(lastEn?.text, 'Orca Tunnel: Off')
+    assert.match(String(lastEn?.tooltip ?? ''), /Click to open status panel/)
+
+    // Switch to zh-CN
+    const saved = await worker1.request('orcaTunnel.saveConfig', { locale: 'zh-CN' })
+    assert.equal(saved.config.locale, 'zh-CN')
+    const stored = host.data().storage['orcaTunnel.config'] as { locale?: string }
+    assert.equal(stored.locale, 'zh-CN')
+
+    assert.equal(await worker1.command('orca-tunnel.disconnect'), '已断开')
+    const zhStatusCalls = host.callsOf('statusBar.update') as Array<{
+      text?: string
+      tooltip?: string
+    }>
+    const lastZh = zhStatusCalls[zhStatusCalls.length - 1]
+    assert.equal(lastZh?.text, 'Orca Tunnel：未连接')
+    assert.match(String(lastZh?.tooltip ?? ''), /点击打开状态面板/)
+  } finally {
+    await worker1.deactivate()
+    setWorkerOptions()
+  }
+
+  // Reload worker with the same persisted storage -> locale 'zh-CN' is preserved
+  const host2 = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    storage: host.data().storage as Record<string, never>
+  })
+  setWorkerOptions({ systemLocale: 'en-US' })
+  const worker2 = await mountWorker(main, { host: host2 })
+  try {
+    const state = await worker2.request('orcaTunnel.getState')
+    assert.equal(state.config.locale, 'zh-CN')
+    assert.equal(await worker2.command('orca-tunnel.disconnect'), '已断开')
+  } finally {
+    await worker2.deactivate()
+    setWorkerOptions()
+  }
   forceExitUnderOrca()
 })

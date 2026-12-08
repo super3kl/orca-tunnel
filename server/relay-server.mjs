@@ -1,6 +1,6 @@
 /**
  * Single-process HTTP/WebSocket relay server for Orca Tunnel.
- * GET /health, WS /_bridge, WS /s/<serverId>
+ * GET /health, GET /api/servers (auth), WS /_bridge, WS /s/<serverId>
  */
 import http from 'node:http'
 import { createHash, timingSafeEqual } from 'node:crypto'
@@ -21,7 +21,7 @@ import {
   WIRE_VERSION
 } from '../src/wire.mjs'
 
-const VERSION = '0.1.0'
+const VERSION = '0.2.0'
 
 /**
  * @typedef {object} RelayServerOptions
@@ -44,6 +44,33 @@ function tokenEqual(a, b) {
   const ha = createHash('sha256').update(a).digest()
   const hb = createHash('sha256').update(b).digest()
   return timingSafeEqual(ha, hb)
+}
+
+/**
+ * Extract Bearer token from an Authorization header without leaking details.
+ * @param {string | string[] | undefined} header
+ * @returns {string | null}
+ */
+function parseBearerToken(header) {
+  if (typeof header !== 'string') return null
+  const m = /^Bearer\s+(\S+)$/i.exec(header.trim())
+  if (!m) return null
+  const candidate = m[1]
+  if (!candidate || candidate.length > 512) return null
+  return candidate
+}
+
+/**
+ * Parse request pathname without trusting req.headers.host.
+ * @param {string | undefined} rawUrl
+ * @returns {string | null}
+ */
+function parseRequestPathname(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/')) return null
+  const qIdx = rawUrl.indexOf('?')
+  const pathOnly = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl
+  if (!pathOnly.startsWith('/')) return null
+  return pathOnly.replace(/\/+$/, '') || '/'
 }
 
 /**
@@ -76,16 +103,65 @@ export function createRelayServer(options) {
   const heartbeatMs = options.heartbeatMs ?? 20_000
   const log = options.log ?? ((msg) => console.error(`[orca-tunnel] ${msg}`))
 
-  /** @type {Map<string, { ws: import('ws').WebSocket, sessions: Map<string, import('ws').WebSocket>, alive: boolean }>} */
+  /** @type {Map<string, { ws: import('ws').WebSocket, sessions: Map<string, import('ws').WebSocket>, alive: boolean, connectedAt: number, lastSeenAt: number }>} */
   const bridges = new Map()
+  let startedAt = Date.now()
 
   const server = http.createServer((req, res) => {
-    if (req.method === 'GET' && (req.url === '/health' || req.url === '/health/')) {
+    const pathname = parseRequestPathname(req.url)
+    if (!pathname) {
+      res.writeHead(400, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ ok: false, error: 'bad request' }))
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/health') {
       res.writeHead(200, { 'content-type': 'application/json' })
       // Strictly NO bridge counts, serverIds, or tokens
       res.end(JSON.stringify({ ok: true, version: VERSION }))
       return
     }
+
+    if (pathname === '/api/servers') {
+      const baseHeaders = {
+        'content-type': 'application/json',
+        'cache-control': 'no-store'
+      }
+      if (req.method !== 'GET') {
+        res.writeHead(405, { ...baseHeaders, allow: 'GET' })
+        res.end(JSON.stringify({ ok: false, error: 'method not allowed' }))
+        return
+      }
+      const bearer = parseBearerToken(req.headers.authorization)
+      if (!bearer || !tokenEqual(bearer, options.token)) {
+        res.writeHead(401, { ...baseHeaders, 'www-authenticate': 'Bearer' })
+        res.end(JSON.stringify({ ok: false, error: 'unauthorized' }))
+        return
+      }
+      const serverTime = Date.now()
+      const servers = []
+      for (const [id, entry] of bridges) {
+        if (entry.ws.readyState !== 1) continue
+        servers.push({
+          serverId: id,
+          connectedAt: entry.connectedAt,
+          lastSeenAt: entry.lastSeenAt,
+          activeSessions: entry.sessions.size
+        })
+      }
+      servers.sort((a, b) => (a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0))
+      res.writeHead(200, baseHeaders)
+      res.end(
+        JSON.stringify({
+          ok: true,
+          serverTime,
+          uptimeMs: Math.max(0, serverTime - startedAt),
+          servers
+        })
+      )
+      return
+    }
+
     res.writeHead(404, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ ok: false, error: 'not found' }))
   })
@@ -205,7 +281,14 @@ export function createRelayServer(options) {
           bridges.delete(serverId)
         }
 
-        bridges.set(serverId, { ws, sessions: new Map(), alive: true })
+        const now = Date.now()
+        bridges.set(serverId, {
+          ws,
+          sessions: new Map(),
+          alive: true,
+          connectedAt: now,
+          lastSeenAt: now
+        })
         try {
           ws.send(
             JSON.stringify({
@@ -226,6 +309,11 @@ export function createRelayServer(options) {
       try {
         const buf = Buffer.isBuffer(data) ? data : Buffer.from(data)
         const { header, payload } = decodeEnvelope(buf, { maxPayloadBytes })
+        const entry = serverId ? bridges.get(serverId) : null
+        if (entry && entry.ws === ws) {
+          entry.lastSeenAt = Date.now()
+          entry.alive = true
+        }
         routeBridgeEnvelope(serverId, header, payload)
       } catch (err) {
         log(`bridge envelope error: ${err instanceof Error ? err.message : String(err)}`)
@@ -237,8 +325,19 @@ export function createRelayServer(options) {
 
     ws.on('pong', () => {
       alive = true
-      if (serverId && bridges.get(serverId)?.ws === ws) {
-        bridges.get(serverId).alive = true
+      const entry = serverId ? bridges.get(serverId) : null
+      if (entry && entry.ws === ws) {
+        entry.alive = true
+        entry.lastSeenAt = Date.now()
+      }
+    })
+
+    ws.on('ping', () => {
+      alive = true
+      const entry = serverId ? bridges.get(serverId) : null
+      if (entry && entry.ws === ws) {
+        entry.alive = true
+        entry.lastSeenAt = Date.now()
       }
     })
 
