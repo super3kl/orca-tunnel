@@ -3,7 +3,7 @@
  * Do NOT inject a `version` field; validate `v === 2` and rewrite ONLY `endpoint`.
  */
 
-import { parseRelayAuthority } from './protocol.ts'
+import { parseRelayAuthority, type ErrorParams, type MessageKey } from './protocol.ts'
 import { validateServerId } from './wire.mjs'
 
 /** Limits mirrored from Orca 1.4.295 PairingOfferSchema / mobile-pairing-protocol-limits. */
@@ -23,7 +23,13 @@ export type PairingPayload = {
 }
 
 export type RewriteOk = { ok: true; pairingUrl: string; endpoint: string; payload: PairingPayload }
-export type RewriteErr = { ok: false; error: string }
+export type RewriteErr = {
+  ok: false
+  error: string
+  errorCode?: MessageKey
+  errorParams?: ErrorParams
+  errorDetail?: string
+}
 export type RewriteResult = RewriteOk | RewriteErr
 
 function isBase64UrlChar(c: number): boolean {
@@ -173,66 +179,133 @@ function validateRelayOffer(relay: unknown, nowMs: number): string | null {
 
 export function parsePairingPayload(input: string, nowMs: number = Date.now()): RewriteResult {
   if (typeof input !== 'string' || input.length > PAIRING_INPUT_MAX_CHARACTERS) {
-    return { ok: false, error: 'Pairing input too large' }
+    return { ok: false, error: 'Pairing input too large', errorCode: 'pairing.errInputTooLarge' }
   }
   const code = extractPairingCode(input)
-  if (!code) return { ok: false, error: 'No pairing code found' }
+  if (!code) return { ok: false, error: 'No pairing code found', errorCode: 'pairing.errNoCode' }
   if (code.length > PAIRING_CODE_MAX_CHARACTERS) {
-    return { ok: false, error: 'Pairing code too large' }
+    return { ok: false, error: 'Pairing code too large', errorCode: 'pairing.errCodeTooLarge' }
   }
   let jsonText: string
   try {
     jsonText = decodeBase64Url(code)
   } catch {
-    return { ok: false, error: 'Pairing code is not valid base64url' }
+    return {
+      ok: false,
+      error: 'Pairing code is not valid base64url',
+      errorCode: 'pairing.errInvalidBase64'
+    }
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(jsonText)
   } catch {
-    return { ok: false, error: 'Pairing payload is not valid JSON' }
+    return {
+      ok: false,
+      error: 'Pairing payload is not valid JSON',
+      errorCode: 'pairing.errInvalidJson'
+    }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: 'Pairing payload must be a JSON object' }
+    return {
+      ok: false,
+      error: 'Pairing payload must be a JSON object',
+      errorCode: 'pairing.errMustBeObject'
+    }
   }
   const obj = parsed as Record<string, unknown>
   if (obj.v !== 2) {
-    return { ok: false, error: `Unsupported pairing version (expected v: 2, got ${String(obj.v)})` }
+    const version = String(obj.v)
+    return {
+      ok: false,
+      error: `Unsupported pairing version (expected v: 2, got ${version})`,
+      errorCode: 'pairing.errUnsupportedVersion',
+      errorParams: { version }
+    }
   }
   if (typeof obj.endpoint !== 'string' || obj.endpoint.trim().length === 0) {
-    return { ok: false, error: 'Pairing payload missing endpoint' }
+    return {
+      ok: false,
+      error: 'Pairing payload missing endpoint',
+      errorCode: 'pairing.errMissingEndpoint'
+    }
   }
   if (obj.endpoint.length > PAIRING_ENDPOINT_MAX_CHARACTERS) {
-    return { ok: false, error: 'Pairing endpoint too large' }
+    return {
+      ok: false,
+      error: 'Pairing endpoint too large',
+      errorCode: 'pairing.errEndpointTooLarge'
+    }
   }
   if (typeof obj.deviceToken !== 'string' || obj.deviceToken.length === 0) {
-    return { ok: false, error: 'Pairing payload missing deviceToken' }
+    return {
+      ok: false,
+      error: 'Pairing payload missing deviceToken',
+      errorCode: 'pairing.errMissingDeviceToken'
+    }
   }
   if (obj.deviceToken.length > PAIRING_DEVICE_TOKEN_MAX_CHARACTERS) {
-    return { ok: false, error: 'deviceToken too large' }
+    return {
+      ok: false,
+      error: 'deviceToken too large',
+      errorCode: 'pairing.errDeviceTokenTooLarge'
+    }
   }
   if (typeof obj.publicKeyB64 !== 'string' || obj.publicKeyB64.length === 0) {
-    return { ok: false, error: 'Pairing payload missing publicKeyB64' }
+    return {
+      ok: false,
+      error: 'Pairing payload missing publicKeyB64',
+      errorCode: 'pairing.errMissingPublicKey'
+    }
   }
   if (obj.publicKeyB64.length > PAIRING_PUBLIC_KEY_MAX_CHARACTERS) {
-    return { ok: false, error: 'publicKeyB64 too large' }
+    return {
+      ok: false,
+      error: 'publicKeyB64 too large',
+      errorCode: 'pairing.errPublicKeyTooLarge'
+    }
   }
   if (obj.scope !== undefined && obj.scope !== 'mobile' && obj.scope !== 'runtime') {
-    return { ok: false, error: "Invalid scope (expected 'mobile' | 'runtime')" }
+    return {
+      ok: false,
+      error: "Invalid scope (expected 'mobile' | 'runtime')",
+      errorCode: 'pairing.errInvalidScope'
+    }
   }
   if (obj.pairedDeviceId !== undefined) {
     if (typeof obj.pairedDeviceId !== 'string' || obj.pairedDeviceId.length === 0 || obj.pairedDeviceId.length > 128) {
-      return { ok: false, error: 'Invalid pairedDeviceId' }
+      return {
+        ok: false,
+        error: 'Invalid pairedDeviceId',
+        errorCode: 'pairing.errInvalidPairedDeviceId'
+      }
     }
   }
   if (obj.relay !== undefined) {
     const relayErr = validateRelayOffer(obj.relay, nowMs)
-    if (relayErr) return { ok: false, error: relayErr }
+    if (relayErr) {
+      return {
+        ok: false,
+        error: relayErr,
+        errorCode: 'pairing.errInvalidRelay',
+        errorDetail: relayErr
+      }
+    }
     if (obj.scope === 'runtime') {
-      return { ok: false, error: 'Relay is invalid for runtime scope' }
+      return {
+        ok: false,
+        error: 'Relay is invalid for runtime scope',
+        errorCode: 'pairing.errInvalidRelay',
+        errorDetail: 'Relay is invalid for runtime scope'
+      }
     }
     if (typeof obj.publicKeyB64 !== 'string' || !isCanonicalBase64Key(obj.publicKeyB64)) {
-      return { ok: false, error: 'Relay offers require a canonical 32-byte public key' }
+      return {
+        ok: false,
+        error: 'Relay offers require a canonical 32-byte public key',
+        errorCode: 'pairing.errInvalidRelay',
+        errorDetail: 'Relay offers require a canonical 32-byte public key'
+      }
     }
   }
   return {
@@ -294,10 +367,17 @@ export function normalizeRelayHostInput(input: string): { ok: true; host: string
  */
 export function buildClientEndpoint(relayHost: string, serverId: string): RewriteResult {
   if (!validateServerId(serverId)) {
-    return { ok: false, error: 'Invalid serverId' }
+    return { ok: false, error: 'Invalid serverId', errorCode: 'pairing.errInvalidServerId' }
   }
   const hostResult = normalizeRelayHostInput(relayHost)
-  if (!hostResult.ok) return hostResult
+  if (!hostResult.ok) {
+    return {
+      ok: false,
+      error: hostResult.error,
+      errorCode: 'pairing.errInvalidRelayHost',
+      errorDetail: hostResult.error
+    }
+  }
   const endpoint = `wss://${hostResult.host}/s/${serverId}`
   return {
     ok: true,

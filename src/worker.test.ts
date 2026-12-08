@@ -2168,5 +2168,301 @@ test('v0.2 locale switching persists to storage and updates status bar & command
     await worker2.deactivate()
     setWorkerOptions()
   }
+})
+
+test('v0.2 F1: fetchFleet enforces streaming 1 MiB cap and cancels oversized ReadableStream early', async () => {
+  let chunksPulled = 0
+  let streamCancelled = false
+  let clCancelled = false
+  let mode: 'chunked' | 'content-length' = 'chunked'
+
+  setWorkerOptions({
+    fetchImpl: async () => {
+      if (mode === 'content-length') {
+        return new Response(
+          new ReadableStream({
+            pull(ctrl) {
+              ctrl.enqueue(new Uint8Array(1024))
+            },
+            cancel() {
+              clCancelled = true
+            }
+          }),
+          {
+            status: 200,
+            headers: {
+              'content-type': 'application/json',
+              'content-length': String(4 * 1024 * 1024)
+            }
+          }
+        )
+      }
+      return new Response(
+        new ReadableStream({
+          pull(ctrl) {
+            if (chunksPulled >= 64) {
+              ctrl.close()
+              return
+            }
+            chunksPulled += 1
+            ctrl.enqueue(new Uint8Array(65_536))
+          },
+          cancel() {
+            streamCancelled = true
+          }
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+  })
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: 'relay.example.com',
+      serverId: 'desk-1',
+      locale: 'en'
+    })
+
+    // 1. Chunked > 1 MiB stream (4 MiB total) stops right past 1 MiB and cancels stream
+    mode = 'chunked'
+    const res1 = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(res1.ok, false)
+    if (!res1.ok) {
+      assert.equal(res1.errorCode, 'fleet.errTooLarge')
+      assert.match(res1.error, /exceeded size limit/i)
+    }
+    assert.equal(streamCancelled, true)
+    const bytesRead = chunksPulled * 65_536
+    assert.ok(
+      bytesRead > 1024 * 1024 && bytesRead < 2 * 1024 * 1024,
+      `expected bounded read near 1 MiB, got ${bytesRead}`
+    )
+
+    // 2. Oversized Content-Length rejects immediately and cancels body
+    mode = 'content-length'
+    const res2 = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(res2.ok, false)
+    if (!res2.ok) {
+      assert.equal(res2.errorCode, 'fleet.errTooLarge')
+    }
+    assert.equal(clCancelled, true)
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('v0.2 F2: fetchFleet isolates in-flight requests across host switch, clearToken, and out-of-order responses', async () => {
+  const makeResp = (id: string) =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        serverTime: 1000,
+        uptimeMs: 500,
+        servers: [{ serverId: id, connectedAt: 1, lastSeenAt: 2, activeSessions: 0 }]
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    )
+
+  const pending: Array<{ resolve: (r: Response) => void; signal: AbortSignal | undefined }> = []
+  setWorkerOptions({
+    fetchImpl: (_url, init) =>
+      new Promise<Response>((resolve) => {
+        pending.push({ resolve, signal: init?.signal ?? undefined })
+      })
+  })
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: 'old.example.com',
+      serverId: 'desk-1',
+      locale: 'en'
+    })
+
+    // Path 1: Switch relayHost while request is in-flight
+    const reqHost = worker.request('orcaTunnel.fetchFleet')
+    await worker.request('orcaTunnel.saveConfig', { relayHost: 'new.example.com' })
+    const pHost = pending.shift()!
+    assert.equal(pHost.signal?.aborted, true)
+    pHost.resolve(makeResp('old-node'))
+    const resHost = await reqHost
+    assert.equal(resHost.ok, false)
+    if (!resHost.ok) assert.equal(resHost.stale, true)
+    assert.equal((await worker.request('orcaTunnel.getState')).fleet, null)
+
+    // Path 2: clearToken while request is in-flight
+    const reqTok = worker.request('orcaTunnel.fetchFleet')
+    await worker.request('orcaTunnel.clearToken')
+    const pTok = pending.shift()!
+    assert.equal(pTok.signal?.aborted, true)
+    pTok.resolve(makeResp('cleared-token-node'))
+    const resTok = await reqTok
+    assert.equal(resTok.ok, false)
+    if (!resTok.ok) assert.equal(resTok.stale, true)
+    const afterClear = await worker.request('orcaTunnel.getState')
+    assert.equal(afterClear.hasToken, false)
+    assert.equal(afterClear.fleet, null)
+
+    // Path 3: Concurrent A/B where B completes before A
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    const reqA = worker.request('orcaTunnel.fetchFleet')
+    const reqB = worker.request('orcaTunnel.fetchFleet')
+    const pA = pending.shift()!
+    const pB = pending.shift()!
+    assert.equal(pA.signal?.aborted, true)
+    pB.resolve(makeResp('new-result'))
+    const resB = await reqB
+    assert.equal(resB.ok, true)
+    pA.resolve(makeResp('old-result'))
+    const resA = await reqA
+    assert.equal(resA.ok, false)
+    if (!resA.ok) assert.equal(resA.stale, true)
+
+    const finalState = await worker.request('orcaTunnel.getState')
+    assert.equal(finalState.fleet?.ok, true)
+    if (finalState.fleet?.ok) {
+      assert.deepEqual(
+        finalState.fleet.servers.map((s) => s.serverId),
+        ['new-result']
+      )
+      assert.equal(finalState.fleet.servers[0]?.endpoint, 'wss://new.example.com/s/new-result')
+    }
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('v0.2 F3: non-2xx unfinished response body is cancelled and socket closes promptly', async () => {
+  const sockets = new Set<net.Socket>()
+  let requestClosed = false
+  const server = http.createServer((req, res) => {
+    req.on('close', () => {
+      requestClosed = true
+    })
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.write('unfinished-body')
+    // Intentionally never call res.end()
+  })
+  server.on('connection', (sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') throw new Error('expected address')
+
+  let capturedSignal: AbortSignal | undefined
+  setWorkerOptions({
+    fleetTimeoutMs: 500,
+    fetchImpl: (url, init) => {
+      capturedSignal = init?.signal ?? undefined
+      return fetch(url, init)
+    }
+  })
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: `127.0.0.1:${addr.port}`,
+      serverId: 'desk-1',
+      allowInsecureLoopback: true,
+      locale: 'zh-CN'
+    })
+
+    const res = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(res.ok, false)
+    if (!res.ok) {
+      assert.equal(res.serverUpgradeRequired, true)
+      assert.equal(res.statusCode, 404)
+    }
+
+    await waitFor(() => requestClosed && sockets.size === 0, 1500, 'hanging 404 socket close')
+    assert.equal(requestClosed, true)
+    assert.equal(sockets.size, 0)
+    assert.equal(capturedSignal?.aborted, true)
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+    for (const s of [...sockets]) {
+      try {
+        s.destroy()
+      } catch {
+        /* ignore */
+      }
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('v0.2 F4: cached fleet 401, pairing errors, and bridge connect errors translate dynamically with locale', async () => {
+  setWorkerOptions({
+    fetchImpl: async () => new Response('', { status: 401 })
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: 'relay.example.com',
+      serverId: 'desk-1',
+      locale: 'en'
+    })
+
+    // 1. 401 produced in EN -> switch to zh-CN -> cached fleet error re-translates immediately
+    const f1 = await worker.request('orcaTunnel.fetchFleet')
+    assert.equal(f1.ok, false)
+    if (!f1.ok) {
+      assert.equal(f1.errorCode, 'fleet.errUnauthorized')
+      assert.equal(f1.error, 'Authentication failed (check Auth token)')
+    }
+
+    const switchedZh = await worker.request('orcaTunnel.saveConfig', { locale: 'zh-CN' })
+    assert.equal(switchedZh.fleet?.ok, false)
+    if (switchedZh.fleet && !switchedZh.fleet.ok) {
+      assert.equal(switchedZh.fleet.error, '鉴权失败，请检查认证令牌')
+    }
+    const stateZh = await worker.request('orcaTunnel.getState')
+    assert.equal(stateZh.fleet?.ok, false)
+    if (stateZh.fleet && !stateZh.fleet.ok) {
+      assert.equal(stateZh.fleet.error, '鉴权失败，请检查认证令牌')
+    }
+
+    // 2. rewritePairing invalid input in zh-CN returns Chinese message
+    const badPair = await worker.request('orcaTunnel.rewritePairing', { pairing: 'bad' })
+    assert.equal(badPair.ok, false)
+    if (!badPair.ok) {
+      assert.equal(badPair.errorCode, 'pairing.errNoCode')
+      assert.equal(badPair.error, '未找到有效的配对码')
+    }
+
+    // 3. connect with missing token in zh-CN returns Chinese lastError, and re-translates on switch back to EN
+    await worker.request('orcaTunnel.clearToken')
+    const connZh = await worker.request('orcaTunnel.connect')
+    assert.equal(connZh.lastErrorCode, 'bridge.errMissingToken')
+    assert.equal(connZh.lastError, '请先设置认证令牌')
+
+    const switchedEn = await worker.request('orcaTunnel.saveConfig', { locale: 'en' })
+    assert.equal(switchedEn.lastError, 'Auth token is required')
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
   forceExitUnderOrca()
 })

@@ -344,3 +344,158 @@ test('v0.2 fleet overview shows friendly upgrade callout for v0.1 server 404', a
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
+
+test('v0.2 F2 panel: changing relayHost while fleet request is pending triggers fresh fetch and ignores stale response', async () => {
+  const resolvers: Array<(r: FleetResult) => void> = []
+  let state = baseState({
+    hasToken: true,
+    fleet: sampleFleet(),
+    config: {
+      relayHost: 'old.example.com',
+      serverId: 'desk-1',
+      localOrcaPort: 6768,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 20_000,
+      locale: 'en'
+    }
+  })
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    requests: {
+      'orcaTunnel.getState': () => state,
+      'orcaTunnel.saveConfig': (input) => {
+        state = baseState({
+          ...state,
+          fleet: null,
+          config: { ...state.config, ...input }
+        })
+        return state
+      },
+      'orcaTunnel.fetchFleet': () =>
+        new Promise<FleetResult>((resolve) => {
+          resolvers.push(resolve)
+        }),
+      'orcaTunnel.connect': () => state,
+      'orcaTunnel.disconnect': () => state,
+      'orcaTunnel.reconnect': () => state,
+      'orcaTunnel.ping': () => state,
+      'orcaTunnel.setToken': () => state,
+      'orcaTunnel.clearToken': () => state,
+      'orcaTunnel.clearLogs': () => state,
+      'orcaTunnel.generatePairing': () => ({ ok: false as const, error: 'x' }),
+      'orcaTunnel.rewritePairing': () => ({ ok: false as const, error: 'x' })
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+  await view.settled()
+
+  // Edit Relay host draft first, then trigger an in-flight Refresh on old.example.com
+  await view.type({ label: 'Relay host' }, 'new.example.com', { replace: true })
+  const refreshP = view.press({ text: 'Refresh' })
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(resolvers.length, 1)
+
+  // Save new.example.com while request #1 is still loading -> must force a fresh fetch #2
+  const saveP = view.press({ text: 'Save settings' })
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(resolvers.length, 2)
+
+  // Request #2 resolves first with new-node, then stale request #1 resolves with old-node
+  resolvers[1]!({
+    ok: true,
+    serverTime: NOW,
+    uptimeMs: 1000,
+    fetchedAt: NOW,
+    servers: [
+      {
+        serverId: 'new-node',
+        connectedAt: NOW - 10_000,
+        lastSeenAt: NOW,
+        activeSessions: 1,
+        endpoint: 'wss://new.example.com/s/new-node'
+      }
+    ]
+  })
+  await new Promise((r) => setTimeout(r, 15))
+
+  resolvers[0]!({
+    ok: true,
+    serverTime: NOW,
+    uptimeMs: 1000,
+    fetchedAt: NOW,
+    servers: [
+      {
+        serverId: 'old-node',
+        connectedAt: NOW - 10_000,
+        lastSeenAt: NOW,
+        activeSessions: 0,
+        endpoint: 'wss://old.example.com/s/old-node'
+      }
+    ]
+  })
+  await Promise.all([refreshP, saveP])
+  await view.settled()
+  assert.ok(view.find({ text: 'new-node' }), 'expected new-node after fetch #2 resolved')
+  assert.equal(view.find({ text: 'old-node' }), null)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('v0.2 F4 panel: cached fleet 401 and bridge errors re-translate immediately on locale toggle', async () => {
+  let state = baseState({
+    hasToken: true,
+    status: 'error',
+    lastError: 'Auth token is required',
+    lastErrorCode: 'bridge.errMissingToken',
+    fleet: {
+      ok: false,
+      error: 'Authentication failed (check Auth token)',
+      errorCode: 'fleet.errUnauthorized',
+      statusCode: 401,
+      fetchedAt: NOW
+    }
+  })
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    requests: {
+      'orcaTunnel.getState': () => state,
+      'orcaTunnel.saveConfig': (input) => {
+        state = baseState({
+          ...state,
+          config: { ...state.config, ...input }
+        })
+        return state
+      },
+      'orcaTunnel.fetchFleet': () => state.fleet!,
+      'orcaTunnel.connect': () => state,
+      'orcaTunnel.disconnect': () => state,
+      'orcaTunnel.reconnect': () => state,
+      'orcaTunnel.ping': () => state,
+      'orcaTunnel.setToken': () => state,
+      'orcaTunnel.clearToken': () => state,
+      'orcaTunnel.clearLogs': () => state,
+      'orcaTunnel.generatePairing': () => ({ ok: false as const, error: 'x' }),
+      'orcaTunnel.rewritePairing': () => ({ ok: false as const, error: 'x' })
+    }
+  })
+
+  const view = await mount(panel, { host, locale: 'en-US' })
+  await view.settled()
+
+  assert.ok(view.find({ text: 'Auth token is required' }))
+  assert.ok(view.find({ text: 'Authentication failed (check Auth token)' }))
+
+  // Switch to zh-CN -> both cached errors re-translate immediately
+  await view.press({ text: '中文' })
+  await view.settled()
+
+  assert.ok(view.find({ text: '请先设置认证令牌' }))
+  assert.ok(view.find({ text: '鉴权失败，请检查认证令牌' }))
+  assert.equal(view.find({ text: 'Authentication failed (check Auth token)' }), null)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

@@ -72,8 +72,41 @@ const EN = {
   'fleet.errRedirect': 'Relay server returned unexpected redirect ({status})',
   'fleet.errHttpStatus': 'Relay server returned HTTP {status}',
   'fleet.errInvalidResponse': 'Relay server returned an invalid fleet payload',
+  'fleet.errTooLarge': 'Relay server response exceeded size limit',
   'fleet.errTimeout': 'Request to relay server timed out',
   'fleet.errNetwork': 'Unable to reach relay server',
+  'fleet.errInvalidUrl': 'Invalid relay server address',
+  'fleet.errSuperseded': 'Fleet refresh was superseded by a newer request',
+
+  'bridge.errMissingToken': 'Auth token is required',
+  'bridge.errMissingRelayHost': 'Relay host is required',
+  'bridge.errInvalidUrl': 'Invalid bridge URL',
+  'bridge.errInsecureWs': 'Plaintext ws:// is only allowed for loopback hosts',
+  'bridge.errLoopbackOptRequired': 'allowInsecureLoopback is required for ws:// loopback',
+  'bridge.errUnauthorized': 'Unauthorized (4001)',
+  'bridge.errSuperseded': 'Superseded by another bridge (4009)',
+  'bridge.errClosed': 'Bridge closed ({code})',
+  'bridge.errConnectFailed': 'Bridge connection failed',
+
+  'pairing.errInputTooLarge': 'Pairing input too large',
+  'pairing.errNoCode': 'No pairing code found',
+  'pairing.errCodeTooLarge': 'Pairing code too large',
+  'pairing.errInvalidBase64': 'Pairing code is not valid base64url',
+  'pairing.errInvalidJson': 'Pairing payload is not valid JSON',
+  'pairing.errMustBeObject': 'Pairing payload must be a JSON object',
+  'pairing.errUnsupportedVersion': 'Unsupported pairing version (expected v: 2, got {version})',
+  'pairing.errMissingEndpoint': 'Pairing payload missing endpoint',
+  'pairing.errEndpointTooLarge': 'Pairing endpoint too large',
+  'pairing.errMissingDeviceToken': 'Pairing payload missing deviceToken',
+  'pairing.errDeviceTokenTooLarge': 'deviceToken too large',
+  'pairing.errMissingPublicKey': 'Pairing payload missing publicKeyB64',
+  'pairing.errPublicKeyTooLarge': 'publicKeyB64 too large',
+  'pairing.errInvalidScope': "Invalid scope (expected 'mobile' | 'runtime')",
+  'pairing.errInvalidPairedDeviceId': 'Invalid pairedDeviceId',
+  'pairing.errInvalidRelay': 'Invalid relay offer',
+  'pairing.errInvalidServerId': 'Invalid serverId',
+  'pairing.errInvalidRelayHost': 'Invalid relay host',
+  'pairing.errCliFailed': 'Failed to generate pairing link',
 
   'card.settings.title': 'Relay settings',
   'card.settings.desc': 'Non-secret config stored locally',
@@ -193,8 +226,41 @@ const ZH_CN: Record<MessageKey, string> = {
   'fleet.errRedirect': '中继服务端返回了异常重定向（HTTP {status}）',
   'fleet.errHttpStatus': '中继服务端返回异常状态码（HTTP {status}）',
   'fleet.errInvalidResponse': '中继服务端返回的节点总览数据格式无效',
+  'fleet.errTooLarge': '中继服务端响应体超过大小上限',
   'fleet.errTimeout': '请求中继服务端超时',
   'fleet.errNetwork': '无法连接到中继服务端',
+  'fleet.errInvalidUrl': '中继服务端地址无效',
+  'fleet.errSuperseded': '节点刷新请求已被更新的请求取代',
+
+  'bridge.errMissingToken': '请先设置认证令牌',
+  'bridge.errMissingRelayHost': '请先配置中继主机',
+  'bridge.errInvalidUrl': '无效的桥接地址',
+  'bridge.errInsecureWs': '仅回环地址允许使用明文 ws://',
+  'bridge.errLoopbackOptRequired': '回环地址使用 ws:// 需要启用 allowInsecureLoopback',
+  'bridge.errUnauthorized': '认证失败，请检查认证令牌（4001）',
+  'bridge.errSuperseded': '当前节点已被另一个桥接连接接管（4009）',
+  'bridge.errClosed': '桥接连接已断开（{code}）',
+  'bridge.errConnectFailed': '桥接连接失败',
+
+  'pairing.errInputTooLarge': '配对输入过长',
+  'pairing.errNoCode': '未找到有效的配对码',
+  'pairing.errCodeTooLarge': '配对码过长',
+  'pairing.errInvalidBase64': '配对码不是有效的 base64url 编码',
+  'pairing.errInvalidJson': '配对内容不是有效的 JSON',
+  'pairing.errMustBeObject': '配对内容必须是 JSON 对象',
+  'pairing.errUnsupportedVersion': '不支持的配对版本（需要 v: 2，实际为 {version}）',
+  'pairing.errMissingEndpoint': '配对内容缺少 endpoint 字段',
+  'pairing.errEndpointTooLarge': '配对 endpoint 过长',
+  'pairing.errMissingDeviceToken': '配对内容缺少 deviceToken 字段',
+  'pairing.errDeviceTokenTooLarge': 'deviceToken 过长',
+  'pairing.errMissingPublicKey': '配对内容缺少 publicKeyB64 字段',
+  'pairing.errPublicKeyTooLarge': 'publicKeyB64 过长',
+  'pairing.errInvalidScope': '配对 scope 无效（应为 mobile 或 runtime）',
+  'pairing.errInvalidPairedDeviceId': 'pairedDeviceId 无效',
+  'pairing.errInvalidRelay': '配对中的 relay 配置无效',
+  'pairing.errInvalidServerId': '节点 ID 无效',
+  'pairing.errInvalidRelayHost': '中继主机格式无效',
+  'pairing.errCliFailed': '生成配对链接失败',
 
   'card.settings.title': '中继配置',
   'card.settings.desc': '保存在本地的非敏感配置',
@@ -315,6 +381,24 @@ export function formatDuration(ms: number, locale: Locale): string {
   if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`
   if (minutes > 0) return `${minutes}m`
   return `${seconds}s`
+}
+
+export type ErrorParams = Record<string, string | number>
+
+export function formatLocalizedError(
+  locale: Locale,
+  code?: MessageKey | null,
+  params?: ErrorParams | null,
+  fallback?: string | null,
+  detail?: string | null
+): string | null {
+  const base = code ? t(locale, code, params ?? undefined) : (fallback ?? null)
+  if (!base) return null
+  const trimmedDetail = detail?.trim()
+  if (trimmedDetail && trimmedDetail !== base) {
+    return `${base}: ${trimmedDetail}`
+  }
+  return base
 }
 
 export function formatSessionCount(count: number, locale: Locale): string {

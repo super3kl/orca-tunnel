@@ -29,13 +29,17 @@ import {
 } from 'orca'
 import {
   formatDuration,
+  formatLocalizedError,
   formatSessionCount,
   resolveLocale,
   t,
-  type Locale
+  type ErrorParams,
+  type Locale,
+  type MessageKey
 } from './i18n.ts'
 import {
   clientEndpointFor,
+  localizeFleetResult,
   statusLabel,
   type BridgeState,
   type BridgeStatus,
@@ -50,6 +54,9 @@ const connectedAt = atom<number | null>(null)
 const activeSessions = atom(0)
 const hasToken = atom(false)
 const lastError = atom<string | null>(null)
+const lastErrorCode = atom<MessageKey | null>(null)
+const lastErrorParams = atom<ErrorParams | null>(null)
+const lastErrorDetail = atom<string | null>(null)
 const clientEndpoint = atom<string | null>(null)
 const logsText = atom('')
 const notice = atom<string | null>(null)
@@ -57,6 +64,7 @@ const notice = atom<string | null>(null)
 // Saved config summary & locale — updated from worker state without touching drafts
 const savedRelayHost = atom('')
 const savedServerId = atom('')
+const savedAllowInsecureLoopback = atom(false)
 const configuredLocale = atom<Locale | undefined>(undefined)
 
 // Relay fleet overview state
@@ -74,30 +82,58 @@ const pairingInput = atom('')
 const pairingOutput = atom('')
 
 let panelSignal: AbortSignal | null = null
+let fleetRequestSeq = 0
+let fleetContextGen = 0
 
 function currentLocale(): Locale {
   return resolveLocale(read(configuredLocale), env.locale)
 }
 
+function invalidatePanelFleetContext(): void {
+  fleetContextGen++
+  fleetRequestSeq++
+  set(fleetLoading, false)
+  set(fleet, null)
+}
+
 function applyStatus(state: BridgeState): void {
   const prevHost = read(savedRelayHost)
+  const prevHasToken = read(hasToken)
+  const prevLoopback = read(savedAllowInsecureLoopback)
+  const nextLoopback = Boolean(state.config.allowInsecureLoopback)
+  const fleetContextChanged =
+    (prevHost !== '' && state.config.relayHost !== prevHost) ||
+    state.hasToken !== prevHasToken ||
+    nextLoopback !== prevLoopback
+
   set(status, state.status)
   set(latencyMs, state.latencyMs)
   set(connectedAt, state.connectedAt)
   set(activeSessions, state.activeSessions)
   set(hasToken, state.hasToken)
   set(lastError, state.lastError)
+  set(lastErrorCode, state.lastErrorCode ?? null)
+  set(lastErrorParams, state.lastErrorParams ?? null)
+  set(lastErrorDetail, state.lastErrorDetail ?? null)
   set(clientEndpoint, state.clientEndpoint)
   set(savedRelayHost, state.config.relayHost)
   set(savedServerId, state.config.serverId)
+  set(savedAllowInsecureLoopback, nextLoopback)
   set(configuredLocale, state.config.locale)
+
+  if (fleetContextChanged) {
+    fleetContextGen++
+    fleetRequestSeq++
+    set(fleetLoading, false)
+  }
+
   if (state.fleet != null) {
-    set(fleet, state.fleet)
-  } else if (
-    !state.hasToken ||
-    !state.config.relayHost ||
-    (prevHost && state.config.relayHost !== prevHost)
-  ) {
+    if (!state.fleet.ok && state.fleet.stale) {
+      // Ignore superseded fleet snapshots
+    } else {
+      set(fleet, state.fleet)
+    }
+  } else if (!state.hasToken || !state.config.relayHost || fleetContextChanged) {
     set(fleet, null)
   }
   set(
@@ -135,22 +171,29 @@ function statusTone(s: BridgeStatus): 'neutral' | 'accent' | 'success' | 'warnin
   }
 }
 
-async function refreshFleet(): Promise<void> {
-  if (read(fleetLoading)) return
+async function refreshFleet(opts?: { force?: boolean }): Promise<void> {
+  if (!opts?.force && read(fleetLoading)) return
+  const seq = ++fleetRequestSeq
+  const ctxGen = fleetContextGen
   set(fleetLoading, true)
   try {
     const result = await plugin.request('orcaTunnel.fetchFleet')
-    if (panelSignal?.aborted) return
+    if (panelSignal?.aborted || seq !== fleetRequestSeq || ctxGen !== fleetContextGen) return
+    if (!result.ok && result.stale) return
     set(fleet, result)
   } catch (err) {
-    if (panelSignal?.aborted) return
+    if (panelSignal?.aborted || seq !== fleetRequestSeq || ctxGen !== fleetContextGen) return
+    const detail = err instanceof Error ? err.message : String(err)
     set(fleet, {
       ok: false,
-      error: err instanceof Error ? err.message : String(err),
+      error:
+        formatLocalizedError(currentLocale(), 'fleet.errNetwork', null, detail, detail) ?? detail,
+      errorCode: 'fleet.errNetwork',
+      ...(detail ? { errorDetail: detail } : {}),
       fetchedAt: Date.now()
     })
   } finally {
-    if (!panelSignal?.aborted) {
+    if (!panelSignal?.aborted && seq === fleetRequestSeq) {
       set(fleetLoading, false)
     }
   }
@@ -163,7 +206,7 @@ async function refreshState(): Promise<void> {
   syncDraftsFromConfig(state.config)
   set(loading, false)
   if (!state.fleet && state.hasToken && state.config.relayHost) {
-    void refreshFleet()
+    void refreshFleet({ force: true })
   }
 }
 
@@ -180,7 +223,7 @@ async function saveConfig(): Promise<void> {
   syncDraftsFromConfig(state.config)
   set(notice, t(currentLocale(), 'notice.settingsSaved'))
   if (state.hasToken && state.config.relayHost) {
-    void refreshFleet()
+    void refreshFleet({ force: true })
   }
 }
 
@@ -209,6 +252,8 @@ function resetDrafts(): void {
 
 export function setup(ctx: PanelContext): () => void {
   panelSignal = ctx.signal
+  fleetRequestSeq = 0
+  fleetContextGen = 0
   ctx.subscriptions.push(
     plugin.on('orcaTunnel.state', (payload) => {
       const prevStatus = read(status)
@@ -220,7 +265,7 @@ export function setup(ctx: PanelContext): () => void {
         payload.hasToken &&
         payload.config.relayHost
       ) {
-        void refreshFleet()
+        void refreshFleet({ force: true })
       }
     })
   )
@@ -232,6 +277,8 @@ export function setup(ctx: PanelContext): () => void {
   return () => {
     if (panelSignal === ctx.signal) {
       panelSignal = null
+      fleetRequestSeq++
+      fleetContextGen++
     }
   }
 }
@@ -250,7 +297,13 @@ export default function Panel() {
   const st = read(status)
   const lat = read(latencyMs)
   const endpoint = read(clientEndpoint)
-  const err = read(lastError)
+  const err = formatLocalizedError(
+    locale,
+    read(lastErrorCode),
+    read(lastErrorParams),
+    read(lastError),
+    read(lastErrorDetail)
+  )
   const msg = read(notice)
   const tokenSet = read(hasToken)
   const connected = read(connectedAt)
@@ -389,11 +442,12 @@ export default function Panel() {
                   .request('orcaTunnel.setToken', { token: tok })
                   .then((state) => {
                     if (panelSignal?.aborted) return
+                    invalidatePanelFleetContext()
                     applyStatus(state)
                     set(draftToken, '')
                     set(notice, t(currentLocale(), 'notice.tokenSaved'))
                     if (state.config.relayHost) {
-                      void refreshFleet()
+                      void refreshFleet({ force: true })
                     }
                   })
                   .catch((e) => set(notice, e instanceof Error ? e.message : String(e)))
@@ -407,6 +461,7 @@ export default function Panel() {
               onPress={() => {
                 void plugin.request('orcaTunnel.clearToken').then((state) => {
                   if (panelSignal?.aborted) return
+                  invalidatePanelFleetContext()
                   applyStatus(state)
                   set(draftToken, '')
                   set(selectedEndpoint, '')
@@ -524,7 +579,8 @@ function FleetCard({ locale }: { locale: Locale }) {
   const tokenSet = read(hasToken)
   const host = read(savedRelayHost)
   const localServerId = read(savedServerId)
-  const snapshot = read(fleet)
+  const rawSnapshot = read(fleet)
+  const snapshot = rawSnapshot ? localizeFleetResult(rawSnapshot, locale) : null
   const isLoading = read(fleetLoading)
   const copyTarget = read(selectedEndpoint)
   const configured = tokenSet && Boolean(host)
@@ -665,7 +721,7 @@ function ToolbarConnect({ locale }: { locale: Locale }) {
             if (panelSignal?.aborted) return
             applyStatus(state)
             if (state.status === 'connected' && state.hasToken && state.config.relayHost) {
-              void refreshFleet()
+              void refreshFleet({ force: true })
             }
           })
         }}
@@ -691,7 +747,7 @@ function ToolbarConnect({ locale }: { locale: Locale }) {
             if (panelSignal?.aborted) return
             applyStatus(state)
             if (state.status === 'connected' && state.hasToken && state.config.relayHost) {
-              void refreshFleet()
+              void refreshFleet({ force: true })
             }
           })
         }}

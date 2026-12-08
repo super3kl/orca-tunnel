@@ -23,7 +23,9 @@ import {
   isLoopbackHostname,
   type BridgeState,
   type BridgeStatus,
+  type ErrorParams,
   type LogEntry,
+  type MessageKey,
   type RelayConfig
 } from './protocol.ts'
 
@@ -499,6 +501,9 @@ export class BridgeClient {
   private latencyMs: number | null = null
   private connectedAt: number | null = null
   private lastError: string | null = null
+  private lastErrorCode: MessageKey | null = null
+  private lastErrorParams: ErrorParams | null = null
+  private lastErrorDetail: string | null = null
   private logs: LogEntry[] = []
   private sessions = new Map<string, Session>()
 
@@ -544,6 +549,9 @@ export class BridgeClient {
       connectedAt: this.connectedAt,
       activeSessions: this.sessions.size,
       lastError: this.lastError,
+      lastErrorCode: this.lastErrorCode,
+      lastErrorParams: this.lastErrorParams,
+      lastErrorDetail: this.lastErrorDetail,
       clientEndpoint: clientEndpointFor(this.config),
       logs: this.logs.slice()
     }
@@ -619,11 +627,11 @@ export class BridgeClient {
   private async openBridge(gen: number): Promise<void> {
     if (this.disposed || gen !== this.opGen) return
     if (!this.token) {
-      this.setStatus('error', 'Auth token is required')
+      this.setStatus('error', 'Auth token is required', 'bridge.errMissingToken')
       return
     }
     if (!this.config.relayHost) {
-      this.setStatus('error', 'relayHost is required')
+      this.setStatus('error', 'relayHost is required', 'bridge.errMissingRelayHost')
       return
     }
 
@@ -631,7 +639,16 @@ export class BridgeClient {
     try {
       url = this.assertBridgeUrl(bridgeUrlFor(this.config))
     } catch (err) {
-      this.setStatus('error', err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      const code: MessageKey =
+        msg === 'Plaintext ws:// is only allowed for loopback hosts'
+          ? 'bridge.errInsecureWs'
+          : msg === 'allowInsecureLoopback is required for ws:// loopback'
+            ? 'bridge.errLoopbackOptRequired'
+            : 'bridge.errInvalidUrl'
+      const detail =
+        code === 'bridge.errInvalidUrl' && msg !== 'Invalid bridge URL' ? this.redact(msg) : null
+      this.setStatus('error', msg, code, null, detail)
       return
     }
 
@@ -639,7 +656,8 @@ export class BridgeClient {
     try {
       ws = this.wsFactory(url)
     } catch (err) {
-      this.setStatus('error', this.redact(err instanceof Error ? err.message : String(err)))
+      const msg = this.redact(err instanceof Error ? err.message : String(err))
+      this.setStatus('error', msg, 'bridge.errConnectFailed', null, msg)
       return
     }
     if (gen !== this.opGen || this.disposed) {
@@ -1279,21 +1297,36 @@ export class BridgeClient {
 
     // Terminal auth failures — stop reconnecting
     if (code === CLOSE.UNAUTHORIZED || code === CLOSE.SUPERSEDED) {
-      const msg =
-        code === CLOSE.UNAUTHORIZED
-          ? 'Unauthorized (4001)'
-          : 'Superseded by another bridge (4009)'
-      this.setStatus('error', msg)
+      const isUnauthorized = code === CLOSE.UNAUTHORIZED
+      const msg = isUnauthorized
+        ? 'Unauthorized (4001)'
+        : 'Superseded by another bridge (4009)'
+      this.setStatus(
+        'error',
+        msg,
+        isUnauthorized ? 'bridge.errUnauthorized' : 'bridge.errSuperseded'
+      )
       this.log('error', msg)
       return
     }
 
-    this.scheduleReconnect(gen, reason || `bridge closed (${code})`)
+    this.scheduleReconnect(gen, reason || `bridge closed (${code})`, code, Boolean(reason))
   }
 
-  private scheduleReconnect(gen: number, reason: string): void {
+  private scheduleReconnect(
+    gen: number,
+    reason: string,
+    closeCode?: number,
+    hasCustomReason = false
+  ): void {
     if (this.disposed || this.intentionalStop || gen !== this.opGen) return
-    this.setStatus('reconnecting', reason)
+    this.setStatus(
+      'reconnecting',
+      reason,
+      closeCode != null ? 'bridge.errClosed' : null,
+      closeCode != null ? { code: closeCode } : null,
+      hasCustomReason ? this.redact(reason) : null
+    )
     this.clearReconnectTimer()
     const attempt = this.reconnectAttempt++
     const exp = Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** Math.min(attempt, 8))
@@ -1351,12 +1384,26 @@ export class BridgeClient {
     }
   }
 
-  private setStatus(status: BridgeStatus, error: string | null): void {
+  private setStatus(
+    status: BridgeStatus,
+    error: string | null,
+    errorCode: MessageKey | null = null,
+    errorParams: ErrorParams | null = null,
+    errorDetail: string | null = null
+  ): void {
     this.status = status
-    if (error != null) this.lastError = this.redact(error)
-    else if (status === 'connected' || status === 'stopped' || status === 'starting') {
-      if (status !== 'starting') this.lastError = status === 'connected' ? null : this.lastError
-      if (status === 'connected') this.lastError = null
+    if (error != null) {
+      this.lastError = this.redact(error)
+      this.lastErrorCode = errorCode
+      this.lastErrorParams = errorParams
+      this.lastErrorDetail = errorDetail ? this.redact(errorDetail) : null
+    } else if (status === 'connected' || status === 'stopped' || status === 'starting') {
+      if (status === 'connected') {
+        this.lastError = null
+        this.lastErrorCode = null
+        this.lastErrorParams = null
+        this.lastErrorDetail = null
+      }
     }
     this.emit()
   }

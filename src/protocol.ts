@@ -1,9 +1,16 @@
 // Shared config, status, pairing result, fleet overview, and typed panel <-> worker RPC / post messages.
 
-import { normalizeLocale, t, type Locale } from './i18n.ts'
+import {
+  formatLocalizedError,
+  normalizeLocale,
+  t,
+  type ErrorParams,
+  type Locale,
+  type MessageKey
+} from './i18n.ts'
 import { validateServerId } from './wire.mjs'
 
-export type { Locale }
+export type { ErrorParams, Locale, MessageKey }
 
 export type BridgeStatus = 'stopped' | 'starting' | 'connected' | 'reconnecting' | 'error'
 
@@ -48,9 +55,13 @@ export type FleetSnapshot = {
 export type FleetErrorResult = {
   ok: false
   error: string
+  errorCode?: MessageKey
+  errorParams?: ErrorParams
+  errorDetail?: string
   fetchedAt: number
   serverUpgradeRequired?: boolean
   statusCode?: number
+  stale?: boolean
 }
 
 export type FleetResult = FleetSnapshot | FleetErrorResult
@@ -69,6 +80,9 @@ export type BridgeState = {
   connectedAt: number | null
   activeSessions: number
   lastError: string | null
+  lastErrorCode?: MessageKey | null
+  lastErrorParams?: ErrorParams | null
+  lastErrorDetail?: string | null
   clientEndpoint: string | null
   logs: LogEntry[]
   fleet?: FleetResult | null
@@ -81,6 +95,9 @@ export type PairingResult = {
 } | {
   ok: false
   error: string
+  errorCode?: MessageKey
+  errorParams?: ErrorParams
+  errorDetail?: string
 }
 
 export type RelayAuthority =
@@ -380,6 +397,44 @@ export function statusLabel(status: BridgeStatus, locale: Locale = 'en'): string
     case 'stopped':
     default:
       return t(locale, 'status.stopped')
+  }
+}
+
+export function localizeFleetResult(result: FleetResult, locale: Locale): FleetResult {
+  if (result.ok) return result
+  if (result.serverUpgradeRequired) {
+    return {
+      ...result,
+      errorCode: result.errorCode ?? 'fleet.upgradeBody',
+      error: t(locale, 'fleet.upgradeBody')
+    }
+  }
+  const translated = formatLocalizedError(
+    locale,
+    result.errorCode,
+    result.errorParams,
+    result.error,
+    result.errorDetail
+  )
+  return {
+    ...result,
+    error: translated ?? result.error
+  }
+}
+
+export function localizeBridgeState(state: BridgeState, locale: Locale): BridgeState {
+  const localizedError = formatLocalizedError(
+    locale,
+    state.lastErrorCode,
+    state.lastErrorParams,
+    state.lastError,
+    state.lastErrorDetail
+  )
+  const localizedFleet = state.fleet ? localizeFleetResult(state.fleet, locale) : state.fleet
+  return {
+    ...state,
+    lastError: localizedError,
+    fleet: localizedFleet
   }
 }
 

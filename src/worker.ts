@@ -7,21 +7,27 @@ import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { BridgeClient } from './bridge-client.ts'
 import {
+  formatLocalizedError,
   resolveLocale,
   t,
-  type Locale
+  type ErrorParams,
+  type Locale,
+  type MessageKey
 } from './i18n.ts'
 import { redactSecrets, rewritePairingEndpoint } from './pairing.ts'
 import {
   assertFleetApiUrl,
   clientEndpointFor,
   fleetApiUrlFor,
+  localizeBridgeState,
+  localizeFleetResult,
   normalizeConfig,
   SECRET_KEYS,
   statusLabel,
   STORAGE_KEYS,
   suggestServerId,
   type BridgeState,
+  type FleetErrorResult,
   type FleetResult,
   type FleetServerNode,
   type FleetSnapshot,
@@ -58,6 +64,8 @@ let config: RelayConfig = normalizeConfig({}, suggestServerId(hostname()))
 let token = ''
 let disposed = false
 let activationGen = 0
+let fleetConfigGen = 0
+let fleetReqSeq = 0
 let lastState: BridgeState | null = null
 let lastFleet: FleetResult | null = null
 let cachedPluginKey: string | null = null
@@ -68,6 +76,24 @@ function activeLocale(cfg: RelayConfig = config): Locale {
   return resolveLocale(cfg.locale, workerOptions.systemLocale)
 }
 
+function abortActiveFleetRequests(): void {
+  for (const controller of [...activeFleetControllers]) {
+    try {
+      if (!controller.signal.aborted) controller.abort()
+    } catch {
+      // ignore
+    }
+  }
+  activeFleetControllers.clear()
+}
+
+function invalidateFleetState(): void {
+  fleetConfigGen++
+  fleetReqSeq++
+  lastFleet = null
+  abortActiveFleetRequests()
+}
+
 /** Inject CLI / test doubles before `activate` / `mountWorker`. Cleared by `deactivate`. */
 export function setWorkerOptions(options: WorkerOptions = {}): void {
   workerOptions = options
@@ -75,14 +101,16 @@ export function setWorkerOptions(options: WorkerOptions = {}): void {
 }
 
 function withFleet(state: BridgeState): BridgeState {
-  return { ...state, fleet: lastFleet }
+  const locale = activeLocale(state.config)
+  return localizeBridgeState({ ...state, fleet: lastFleet }, locale)
 }
 
-function publish(state: BridgeState): void {
+function publish(state: BridgeState): BridgeState {
   const enriched = withFleet(state)
   lastState = enriched
   orcaRef?.panels.post('orcaTunnel.state', enriched)
   void updateStatusBar(enriched)
+  return enriched
 }
 
 function statusBarTooltip(state: BridgeState): string {
@@ -180,20 +208,155 @@ function ensureBridge(): BridgeClient {
 
 function currentState(): BridgeState {
   if (bridge) return withFleet(bridge.getState())
-  return (
-    lastState ?? {
-      status: 'stopped',
-      config: { ...config },
-      hasToken: token.length > 0,
-      latencyMs: null,
-      connectedAt: null,
-      activeSessions: 0,
-      lastError: null,
-      clientEndpoint: clientEndpointFor(config),
-      logs: [],
-      fleet: lastFleet
+  if (lastState) return withFleet(lastState)
+  return withFleet({
+    status: 'stopped',
+    config: { ...config },
+    hasToken: token.length > 0,
+    latencyMs: null,
+    connectedAt: null,
+    activeSessions: 0,
+    lastError: null,
+    clientEndpoint: clientEndpointFor(config),
+    logs: [],
+    fleet: lastFleet
+  })
+}
+
+async function disposeResponseAndAbort(
+  res: Response | null | undefined,
+  controller: AbortController
+): Promise<void> {
+  try {
+    await res?.body?.cancel()
+  } catch {
+    // ignore
+  }
+  try {
+    if (!controller.signal.aborted) {
+      controller.abort()
     }
-  )
+  } catch {
+    // ignore
+  }
+}
+
+async function readResponseTextBounded(
+  res: Response,
+  maxBytes: number,
+  controller: AbortController,
+  isStillValid: () => boolean
+): Promise<
+  | { ok: true; text: string }
+  | { ok: false; reason: 'too_large' | 'superseded' }
+> {
+  const clHeader = res.headers?.get?.('content-length')
+  if (clHeader != null) {
+    const cl = Number(clHeader.trim())
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      await disposeResponseAndAbort(res, controller)
+      return { ok: false, reason: 'too_large' }
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    try {
+      while (true) {
+        if (!isStillValid()) {
+          try {
+            await reader.cancel('superseded')
+          } catch {
+            // ignore
+          }
+          if (!controller.signal.aborted) controller.abort()
+          return { ok: false, reason: 'superseded' }
+        }
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value)
+        totalBytes += chunk.byteLength
+        if (totalBytes > maxBytes) {
+          try {
+            await reader.cancel('response body exceeded limit')
+          } catch {
+            // ignore
+          }
+          try {
+            if (!controller.signal.aborted) controller.abort()
+          } catch {
+            // ignore
+          }
+          return { ok: false, reason: 'too_large' }
+        }
+        chunks.push(chunk)
+      }
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {
+        // ignore
+      }
+    }
+    if (!isStillValid()) {
+      if (!controller.signal.aborted) controller.abort()
+      return { ok: false, reason: 'superseded' }
+    }
+    const combined = new Uint8Array(totalBytes)
+    let offset = 0
+    for (const chunk of chunks) {
+      combined.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return { ok: true, text: new TextDecoder('utf-8').decode(combined) }
+  }
+
+  // Fallback for synthetic Response mocks without ReadableStream body
+  if (typeof res.arrayBuffer === 'function') {
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (!isStillValid()) return { ok: false, reason: 'superseded' }
+    if (buf.byteLength > maxBytes) {
+      if (!controller.signal.aborted) controller.abort()
+      return { ok: false, reason: 'too_large' }
+    }
+    return { ok: true, text: new TextDecoder('utf-8').decode(buf) }
+  }
+  const text = await res.text()
+  if (!isStillValid()) return { ok: false, reason: 'superseded' }
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    if (!controller.signal.aborted) controller.abort()
+    return { ok: false, reason: 'too_large' }
+  }
+  return { ok: true, text }
+}
+
+function makeFleetError(
+  errorCode: MessageKey,
+  opts?: {
+    errorParams?: ErrorParams
+    errorDetail?: string
+    fetchedAt?: number
+    serverUpgradeRequired?: boolean
+    statusCode?: number
+    stale?: boolean
+  }
+): FleetErrorResult {
+  const locale = activeLocale()
+  const base: FleetErrorResult = {
+    ok: false,
+    error: '',
+    errorCode,
+    ...(opts?.errorParams ? { errorParams: opts.errorParams } : {}),
+    ...(opts?.errorDetail ? { errorDetail: opts.errorDetail } : {}),
+    fetchedAt: opts?.fetchedAt ?? Date.now(),
+    ...(opts?.serverUpgradeRequired ? { serverUpgradeRequired: true } : {}),
+    ...(opts?.statusCode != null ? { statusCode: opts.statusCode } : {}),
+    ...(opts?.stale ? { stale: true } : {})
+  }
+  return localizeFleetResult(base, locale) as FleetErrorResult
 }
 
 function parseFleetPayload(
@@ -258,24 +421,35 @@ function parseFleetPayload(
 }
 
 async function fetchFleetSnapshot(gen: number): Promise<FleetResult> {
-  const locale = activeLocale()
+  const reqSeq = ++fleetReqSeq
+  const cfgGen = fleetConfigGen
   const now = Date.now()
   const snapshotConfig = { ...config }
   const snapshotToken = token
 
+  // Abort older in-flight fleet requests so superseded sockets are reclaimed promptly.
+  abortActiveFleetRequests()
+
+  const isCurrent = (): boolean =>
+    !disposed && gen === activationGen && cfgGen === fleetConfigGen && reqSeq === fleetReqSeq
+
+  const staleResult = (fetchedAt = Date.now()): FleetErrorResult =>
+    makeFleetError('fleet.errSuperseded', { fetchedAt, stale: true })
+
   const commit = (result: FleetResult): FleetResult => {
-    if (!disposed && gen === activationGen) {
-      lastFleet = result
-      publish(currentState())
+    if (!isCurrent()) {
+      return staleResult(result.fetchedAt)
     }
-    return result
+    lastFleet = result
+    publish(currentState())
+    return localizeFleetResult(result, activeLocale())
   }
 
   if (!snapshotConfig.relayHost) {
-    return commit({ ok: false, error: t(locale, 'fleet.errMissingHost'), fetchedAt: now })
+    return commit(makeFleetError('fleet.errMissingHost', { fetchedAt: now }))
   }
   if (!snapshotToken) {
-    return commit({ ok: false, error: t(locale, 'fleet.errMissingToken'), fetchedAt: now })
+    return commit(makeFleetError('fleet.errMissingToken', { fetchedAt: now }))
   }
 
   let url: string
@@ -286,24 +460,31 @@ async function fetchFleetSnapshot(gen: number): Promise<FleetResult> {
     )
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err)
-    return commit({
-      ok: false,
-      error: redactSecrets(raw, [snapshotToken]),
-      fetchedAt: now
-    })
+    const detail = redactSecrets(raw, [snapshotToken]).replace(/\s+/g, ' ').trim()
+    return commit(
+      makeFleetError('fleet.errInvalidUrl', {
+        errorDetail: detail || undefined,
+        fetchedAt: now
+      })
+    )
   }
 
   const fetchImpl = workerOptions.fetchImpl ?? globalThis.fetch
   if (typeof fetchImpl !== 'function') {
-    return commit({ ok: false, error: t(locale, 'fleet.errNetwork'), fetchedAt: now })
+    return commit(makeFleetError('fleet.errNetwork', { fetchedAt: now }))
   }
 
   const controller = new AbortController()
   activeFleetControllers.add(controller)
   const timeoutMs = workerOptions.fleetTimeoutMs ?? FLEET_TIMEOUT_MS
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
   if (typeof timer.unref === 'function') timer.unref()
 
+  let resRef: Response | null = null
   try {
     const res = await fetchImpl(url, {
       method: 'GET',
@@ -314,94 +495,107 @@ async function fetchFleetSnapshot(gen: number): Promise<FleetResult> {
       redirect: 'manual',
       signal: controller.signal
     })
+    resRef = res
     const fetchedAt = Date.now()
 
-    if (res.status === 404) {
-      return commit({
-        ok: false,
-        error: t(locale, 'fleet.upgradeBody'),
-        fetchedAt,
-        serverUpgradeRequired: true,
-        statusCode: 404
-      })
-    }
-    if (res.status === 401 || res.status === 403) {
-      return commit({
-        ok: false,
-        error: t(locale, 'fleet.errUnauthorized'),
-        fetchedAt,
-        statusCode: res.status
-      })
-    }
-    if (res.status === 405) {
-      return commit({
-        ok: false,
-        error: t(locale, 'fleet.errMethodNotAllowed'),
-        fetchedAt,
-        statusCode: 405
-      })
-    }
-    if (res.status >= 300 && res.status < 400) {
-      return commit({
-        ok: false,
-        error: t(locale, 'fleet.errRedirect', { status: res.status }),
-        fetchedAt,
-        statusCode: res.status
-      })
-    }
-    if (!res.ok) {
-      return commit({
-        ok: false,
-        error: t(locale, 'fleet.errHttpStatus', { status: res.status }),
-        fetchedAt,
-        statusCode: res.status
-      })
+    if (!isCurrent()) {
+      await disposeResponseAndAbort(res, controller)
+      return staleResult(fetchedAt)
     }
 
-    const bodyText = await res.text()
-    if (Buffer.byteLength(bodyText, 'utf8') > FLEET_MAX_BODY_BYTES) {
-      return commit({
-        ok: false,
-        error: t(locale, 'fleet.errInvalidResponse'),
-        fetchedAt
-      })
+    if (res.status === 404) {
+      await disposeResponseAndAbort(res, controller)
+      return commit(
+        makeFleetError('fleet.upgradeBody', {
+          fetchedAt,
+          serverUpgradeRequired: true,
+          statusCode: 404
+        })
+      )
     }
+    if (res.status === 401 || res.status === 403) {
+      await disposeResponseAndAbort(res, controller)
+      return commit(
+        makeFleetError('fleet.errUnauthorized', {
+          fetchedAt,
+          statusCode: res.status
+        })
+      )
+    }
+    if (res.status === 405) {
+      await disposeResponseAndAbort(res, controller)
+      return commit(
+        makeFleetError('fleet.errMethodNotAllowed', {
+          fetchedAt,
+          statusCode: 405
+        })
+      )
+    }
+    if (res.status >= 300 && res.status < 400) {
+      await disposeResponseAndAbort(res, controller)
+      return commit(
+        makeFleetError('fleet.errRedirect', {
+          errorParams: { status: res.status },
+          fetchedAt,
+          statusCode: res.status
+        })
+      )
+    }
+    if (!res.ok) {
+      await disposeResponseAndAbort(res, controller)
+      return commit(
+        makeFleetError('fleet.errHttpStatus', {
+          errorParams: { status: res.status },
+          fetchedAt,
+          statusCode: res.status
+        })
+      )
+    }
+
+    const bodyRead = await readResponseTextBounded(
+      res,
+      FLEET_MAX_BODY_BYTES,
+      controller,
+      isCurrent
+    )
+    if (!bodyRead.ok) {
+      if (bodyRead.reason === 'superseded' || !isCurrent()) {
+        return staleResult(fetchedAt)
+      }
+      return commit(makeFleetError('fleet.errTooLarge', { fetchedAt }))
+    }
+
     let parsed: unknown
     try {
-      parsed = JSON.parse(bodyText)
+      parsed = JSON.parse(bodyRead.text)
     } catch {
-      return commit({
-        ok: false,
-        error: t(locale, 'fleet.errInvalidResponse'),
-        fetchedAt
-      })
+      return commit(makeFleetError('fleet.errInvalidResponse', { fetchedAt }))
     }
 
     const snapshot = parseFleetPayload(parsed, snapshotConfig.relayHost, fetchedAt)
     if (!snapshot) {
-      return commit({
-        ok: false,
-        error: t(locale, 'fleet.errInvalidResponse'),
-        fetchedAt
-      })
+      return commit(makeFleetError('fleet.errInvalidResponse', { fetchedAt }))
     }
     return commit(snapshot)
   } catch (err) {
+    const wasAborted =
+      timedOut || controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')
+    await disposeResponseAndAbort(resRef, controller)
     const fetchedAt = Date.now()
-    if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-      return commit({
-        ok: false,
-        error: t(locale, 'fleet.errTimeout'),
-        fetchedAt
-      })
+    if (!isCurrent()) {
+      return staleResult(fetchedAt)
+    }
+    if (wasAborted) {
+      return commit(makeFleetError('fleet.errTimeout', { fetchedAt }))
     }
     const raw = err instanceof Error ? err.message : String(err)
     const safe = redactSecrets(raw, [snapshotToken]).replace(/\s+/g, ' ').trim()
-    return commit({
-      ok: false,
-      error: safe || t(locale, 'fleet.errNetwork'),
-      fetchedAt
-    })
+    return commit(
+      makeFleetError('fleet.errNetwork', {
+        errorDetail: safe || undefined,
+        fetchedAt
+      })
+    )
   } finally {
     clearTimeout(timer)
     activeFleetControllers.delete(controller)
@@ -672,15 +866,17 @@ export default async function activate(
 
   orca.panels.handle('orcaTunnel.saveConfig', async (input) => {
     const prevHost = config.relayHost
+    const prevLoopback = Boolean(config.allowInsecureLoopback)
     config = normalizeConfig({ ...config, ...(input ?? {}) }, config.serverId)
-    if (config.relayHost !== prevHost) {
-      lastFleet = null
+    if (
+      config.relayHost !== prevHost ||
+      Boolean(config.allowInsecureLoopback) !== prevLoopback
+    ) {
+      invalidateFleetState()
     }
     await persistConfig(orca)
     ensureBridge().updateConfig(config)
-    const state = currentState()
-    publish(state)
-    return state
+    return publish(currentState())
   })
 
   orca.panels.handle('orcaTunnel.setToken', async ({ token: next }) => {
@@ -692,80 +888,119 @@ export default async function activate(
       throw err
     }
     token = next
+    invalidateFleetState()
     await orca.secrets.set(SECRET_KEYS.token, token)
     ensureBridge().setToken(token)
-    const state = currentState()
-    publish(state)
-    return state
+    return publish(currentState())
   })
 
   orca.panels.handle('orcaTunnel.clearToken', async () => {
     token = ''
-    lastFleet = null
+    invalidateFleetState()
     await orca.secrets.delete(SECRET_KEYS.token)
     ensureBridge().setToken('')
-    const state = currentState()
-    publish(state)
-    return state
+    return publish(currentState())
   })
 
   orca.panels.handle('orcaTunnel.connect', async () => {
     const state = await ensureBridge().connect()
-    publish(state)
-    return state
+    return publish(state)
   })
 
   orca.panels.handle('orcaTunnel.disconnect', async () => {
     const state = await ensureBridge().disconnect()
-    publish(state)
-    return state
+    return publish(state)
   })
 
   orca.panels.handle('orcaTunnel.reconnect', async () => {
     const state = await ensureBridge().reconnect()
-    publish(state)
-    return state
+    return publish(state)
   })
 
   orca.panels.handle('orcaTunnel.ping', async () => {
     ensureBridge().ping()
     // Give a brief moment for pong on a live connection
     await new Promise((r) => setTimeout(r, 50))
-    const state = currentState()
-    publish(state)
-    return state
+    return publish(currentState())
   })
 
   orca.panels.handle('orcaTunnel.generatePairing', async (input) => {
+    const locale = activeLocale()
     const platform = input?.platform === 'mobile' ? 'mobile' : 'desktop'
     if (!config.relayHost || !config.serverId) {
-      return { ok: false as const, error: t(activeLocale(), 'worker.configureFirst') }
+      return {
+        ok: false as const,
+        error: t(locale, 'worker.configureFirst'),
+        errorCode: 'worker.configureFirst' as const
+      }
     }
     try {
       const pairingUrl = await runOrcaPair(platform)
       const rewritten = rewritePairingEndpoint(pairingUrl, config.relayHost, config.serverId)
-      if (!rewritten.ok) return { ok: false as const, error: rewritten.error }
+      if (!rewritten.ok) {
+        return {
+          ok: false as const,
+          error:
+            formatLocalizedError(
+              locale,
+              rewritten.errorCode,
+              rewritten.errorParams,
+              rewritten.error,
+              rewritten.errorDetail
+            ) ?? rewritten.error,
+          ...(rewritten.errorCode ? { errorCode: rewritten.errorCode } : {}),
+          ...(rewritten.errorParams ? { errorParams: rewritten.errorParams } : {}),
+          ...(rewritten.errorDetail ? { errorDetail: rewritten.errorDetail } : {})
+        }
+      }
       return { ok: true as const, pairingUrl: rewritten.pairingUrl, endpoint: rewritten.endpoint }
     } catch (err) {
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err), [token])
-      return { ok: false as const, error: msg }
+      const detail = redactSecrets(err instanceof Error ? err.message : String(err), [token])
+        .replace(/\s+/g, ' ')
+        .trim()
+      return {
+        ok: false as const,
+        error:
+          formatLocalizedError(locale, 'pairing.errCliFailed', null, null, detail) ??
+          t(locale, 'pairing.errCliFailed'),
+        errorCode: 'pairing.errCliFailed' as const,
+        ...(detail ? { errorDetail: detail } : {})
+      }
     }
   })
 
   orca.panels.handle('orcaTunnel.rewritePairing', async ({ pairing }) => {
+    const locale = activeLocale()
     if (!config.relayHost || !config.serverId) {
-      return { ok: false as const, error: t(activeLocale(), 'worker.configureFirst') }
+      return {
+        ok: false as const,
+        error: t(locale, 'worker.configureFirst'),
+        errorCode: 'worker.configureFirst' as const
+      }
     }
     const rewritten = rewritePairingEndpoint(pairing, config.relayHost, config.serverId)
-    if (!rewritten.ok) return { ok: false as const, error: rewritten.error }
+    if (!rewritten.ok) {
+      return {
+        ok: false as const,
+        error:
+          formatLocalizedError(
+            locale,
+            rewritten.errorCode,
+            rewritten.errorParams,
+            rewritten.error,
+            rewritten.errorDetail
+          ) ?? rewritten.error,
+        ...(rewritten.errorCode ? { errorCode: rewritten.errorCode } : {}),
+        ...(rewritten.errorParams ? { errorParams: rewritten.errorParams } : {}),
+        ...(rewritten.errorDetail ? { errorDetail: rewritten.errorDetail } : {})
+      }
+    }
     return { ok: true as const, pairingUrl: rewritten.pairingUrl, endpoint: rewritten.endpoint }
   })
 
   orca.panels.handle('orcaTunnel.clearLogs', async () => {
     ensureBridge().clearLogs()
-    const state = currentState()
-    publish(state)
-    return state
+    return publish(currentState())
   })
 
   orca.panels.handle('orcaTunnel.fetchFleet', async () => fetchFleetSnapshot(gen))
@@ -790,21 +1025,13 @@ export default async function activate(
 export async function deactivate(): Promise<void> {
   disposed = true
   activationGen++
-  for (const controller of activeFleetControllers) {
-    try {
-      controller.abort()
-    } catch {
-      // ignore
-    }
-  }
-  activeFleetControllers.clear()
+  invalidateFleetState()
   if (bridge) {
     await bridge.dispose()
     bridge = null
   }
   orcaRef = null
   lastState = null
-  lastFleet = null
   cachedPluginKey = null
   workerOptions = {}
 }
