@@ -18,6 +18,7 @@ import {
   bridgeUrlFor,
   fleetApiUrlFor,
   isLoopbackHostname,
+  localizeBridgeState,
   normalizeConfig,
   parseRelayAuthority
 } from './protocol.ts'
@@ -464,6 +465,72 @@ test('encode/decode envelope round-trip', () => {
   assert.deepEqual(Array.from(decoded.payload), [1, 2, 3])
   assert.equal(CLOSE.UNAUTHORIZED, 4001)
 })
+
+for (const [timeout, code, en, zh] of [
+  ['heartbeat', 'bridge.errHeartbeatTimeout', 'Bridge heartbeat timed out', '桥接心跳响应超时'],
+  [
+    'soft-death',
+    'bridge.errSoftDeathTimeout',
+    'Bridge response timed out (soft timeout)',
+    '桥接响应超时（软超时）'
+  ]
+] as const) {
+  test(`v0.2 F4: ${timeout} reconnect error re-translates after missing pong`, async () => {
+    const heartbeat = timeout === 'heartbeat'
+    let pings = 0
+    const client = new BridgeClient({
+      config: {
+        relayHost: 'relay.example.com',
+        serverId: SERVER_ID,
+        localOrcaPort: 6768,
+        localOrcaPath: '/',
+        autoConnect: false,
+        heartbeatIntervalMs: heartbeat ? 20 : 60_000,
+        locale: 'zh-CN'
+      },
+      token: TOKEN,
+      softDeathMs: heartbeat ? 60_000 : 20,
+      backoffBaseMs: 60_000,
+      webSocketFactory: () => {
+        const ws: WebSocketLike = {
+          readyState: 1,
+          binaryType: '',
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send(data) {
+            if (typeof data === 'string') {
+              ws.onmessage?.({ data: JSON.stringify({ type: 'auth_ok', v: 1 }) })
+            } else if (decodeEnvelope(data).header.type === 'ping') {
+              pings++
+            }
+          },
+          close() {}
+        }
+        queueMicrotask(() => ws.onopen?.({}))
+        return ws
+      }
+    })
+
+    try {
+      assert.equal((await client.connect()).status, 'connected')
+      if (!heartbeat) client.ping()
+      await waitFor(() => client.getState().status === 'reconnecting', 2000, `${timeout} reconnect`)
+      assert.equal(pings, 1)
+
+      const state = client.getState()
+      assert.equal(state.lastErrorCode, code)
+      const chinese = localizeBridgeState(state, 'zh-CN')
+      assert.equal(chinese.lastError, zh)
+      const english = localizeBridgeState(chinese, 'en')
+      assert.equal(english.lastError, en)
+      assert.equal(localizeBridgeState(english, 'zh-CN').lastError, zh)
+    } finally {
+      await client.dispose()
+    }
+  })
+}
 
 test('E2E: relay ↔ BridgeClient ↔ local Orca ↔ remote client (text/binary/close)', async () => {
   const local = await startLocalOrcaMock()

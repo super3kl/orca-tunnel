@@ -87,6 +87,8 @@ const EN = {
   'bridge.errSuperseded': 'Superseded by another bridge (4009)',
   'bridge.errClosed': 'Bridge closed ({code})',
   'bridge.errConnectFailed': 'Bridge connection failed',
+  'bridge.errHeartbeatTimeout': 'Bridge heartbeat timed out',
+  'bridge.errSoftDeathTimeout': 'Bridge response timed out (soft timeout)',
 
   'pairing.errInputTooLarge': 'Pairing input too large',
   'pairing.errNoCode': 'No pairing code found',
@@ -241,6 +243,8 @@ const ZH_CN: Record<MessageKey, string> = {
   'bridge.errSuperseded': '当前节点已被另一个桥接连接接管（4009）',
   'bridge.errClosed': '桥接连接已断开（{code}）',
   'bridge.errConnectFailed': '桥接连接失败',
+  'bridge.errHeartbeatTimeout': '桥接心跳响应超时',
+  'bridge.errSoftDeathTimeout': '桥接响应超时（软超时）',
 
   'pairing.errInputTooLarge': '配对输入过长',
   'pairing.errNoCode': '未找到有效的配对码',

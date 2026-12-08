@@ -1243,7 +1243,7 @@ export class BridgeClient {
       if (this.status !== 'connected') return
       if (this.awaitingPong) {
         this.log('warn', 'Heartbeat pong timeout; reconnecting')
-        this.forceReconnect('heartbeat timeout')
+        this.forceReconnect('heartbeat timeout', 'bridge.errHeartbeatTimeout')
         return
       }
       this.sendPing()
@@ -1264,7 +1264,7 @@ export class BridgeClient {
     this.softDeathTimer = setTimeout(() => {
       if (!this.awaitingPong) return
       this.log('warn', 'Soft-death timeout; reconnecting')
-      this.forceReconnect('soft-death timeout')
+      this.forceReconnect('soft-death timeout', 'bridge.errSoftDeathTimeout')
     }, this.softDeathMs)
   }
 
@@ -1275,12 +1275,12 @@ export class BridgeClient {
     }
   }
 
-  private forceReconnect(reason: string): void {
+  private forceReconnect(reason: string, errorCode: MessageKey): void {
     if (this.intentionalStop || this.disposed) return
     const gen = ++this.opGen
     this.teardownBridge('force-reconnect')
     this.connectedAt = null
-    this.scheduleReconnect(gen, reason)
+    this.scheduleReconnect(gen, reason, errorCode)
   }
 
   private handleBridgeClose(gen: number, code: number, reason: string): void {
@@ -1310,23 +1310,24 @@ export class BridgeClient {
       return
     }
 
-    this.scheduleReconnect(gen, reason || `bridge closed (${code})`, code, Boolean(reason))
+    this.scheduleReconnect(
+      gen,
+      reason || `bridge closed (${code})`,
+      'bridge.errClosed',
+      { code },
+      reason || null
+    )
   }
 
   private scheduleReconnect(
     gen: number,
     reason: string,
-    closeCode?: number,
-    hasCustomReason = false
+    errorCode: MessageKey,
+    errorParams: ErrorParams | null = null,
+    errorDetail: string | null = null
   ): void {
     if (this.disposed || this.intentionalStop || gen !== this.opGen) return
-    this.setStatus(
-      'reconnecting',
-      reason,
-      closeCode != null ? 'bridge.errClosed' : null,
-      closeCode != null ? { code: closeCode } : null,
-      hasCustomReason ? this.redact(reason) : null
-    )
+    this.setStatus('reconnecting', reason, errorCode, errorParams, errorDetail)
     this.clearReconnectTimer()
     const attempt = this.reconnectAttempt++
     const exp = Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** Math.min(attempt, 8))
