@@ -1,0 +1,334 @@
+// Shared config, status, pairing result, and typed panel <-> worker RPC / post messages.
+
+import { validateServerId } from './wire.mjs'
+
+export type BridgeStatus = 'stopped' | 'starting' | 'connected' | 'reconnecting' | 'error'
+
+export type RelayConfig = {
+  /** Host or host:port, e.g. `orca.example.com` or `orca.example.com:8443`. */
+  relayHost: string
+  /** Machine id; suggested from sanitized os.hostname(). */
+  serverId: string
+  /** Local Orca runtime WebSocket port. */
+  localOrcaPort: number
+  /** Local Orca WebSocket path (default `/`). */
+  localOrcaPath: string
+  /** Connect on worker activation when a token is present. */
+  autoConnect: boolean
+  /** App-level ping interval in ms. */
+  heartbeatIntervalMs: number
+  /**
+   * Allow plaintext `ws://` only for loopback hosts.
+   * Public hosts MUST use `wss://`.
+   */
+  allowInsecureLoopback?: boolean
+}
+
+export type LogEntry = {
+  at: number
+  level: 'info' | 'warn' | 'error' | 'debug'
+  message: string
+}
+
+export type BridgeState = {
+  status: BridgeStatus
+  config: RelayConfig
+  hasToken: boolean
+  latencyMs: number | null
+  connectedAt: number | null
+  activeSessions: number
+  lastError: string | null
+  clientEndpoint: string | null
+  logs: LogEntry[]
+}
+
+export type PairingResult = {
+  ok: true
+  pairingUrl: string
+  endpoint: string
+} | {
+  ok: false
+  error: string
+}
+
+export type RelayAuthority =
+  | { ok: true; host: string; hostname: string; port: number | null }
+  | { ok: false; error: string }
+
+export const DEFAULT_CONFIG: RelayConfig = {
+  relayHost: '',
+  serverId: '',
+  localOrcaPort: 6768,
+  localOrcaPath: '/',
+  autoConnect: false,
+  heartbeatIntervalMs: 20_000,
+  allowInsecureLoopback: false
+}
+
+export const STORAGE_KEYS = {
+  config: 'orcaTunnel.config'
+} as const
+
+export const SECRET_KEYS = {
+  token: 'orcaTunnel.token'
+} as const
+
+const DNS_LABEL = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/
+const IPV4_HOST_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+
+/** Sanitize a hostname into a valid serverId suggestion. */
+export function suggestServerId(hostname: string): string {
+  const cleaned = hostname
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .slice(0, 64)
+  if (validateServerId(cleaned)) return cleaned
+  return `host-${Date.now().toString(36)}`.slice(0, 64)
+}
+
+function isValidIpv4(hostname: string): boolean {
+  const m = IPV4_HOST_RE.exec(hostname)
+  if (!m) return false
+  return m.slice(1).every((part) => {
+    const n = Number(part)
+    return Number.isInteger(n) && n >= 0 && n <= 255 && String(n) === part
+  })
+}
+
+function isValidDnsHostname(hostname: string): boolean {
+  if (!hostname || hostname.length > 253) return false
+  if (hostname.includes('..') || hostname.startsWith('.') || hostname.endsWith('.')) return false
+  return hostname.split('.').every((label) => DNS_LABEL.test(label))
+}
+
+function isValidIpv6Literal(hostname: string): boolean {
+  // hostname without brackets; use URL parser for a trustworthy check
+  try {
+    const u = new URL(`http://[${hostname}]/`)
+    return Boolean(u.hostname)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Strict loopback hostname check — NEVER use a textual `127.` prefix alone.
+ * Allows: localhost, ::1 / [::1], and validated IPv4 127.x.y.z (octets 0..255).
+ * WHATWG `URL.hostname` for IPv6 is bracketed (`[::1]`); normalize one pair.
+ */
+export function isLoopbackHostname(hostname: string): boolean {
+  let h = hostname.trim().toLowerCase()
+  if (h.startsWith('[') && h.endsWith(']') && h.indexOf(']') === h.length - 1) {
+    h = h.slice(1, -1)
+  }
+  if (h === 'localhost') return true
+  if (h === '::1') return true
+  if (!isValidIpv4(h)) return false
+  return h.startsWith('127.')
+}
+
+/** @deprecated Prefer isLoopbackHostname after parsing; kept for callers that pass a hostname. */
+export function isLoopbackHost(host: string): boolean {
+  const parsed = parseRelayAuthority(host)
+  if (!parsed.ok) {
+    // Fall back carefully: only exact known loopbacks, never 127. prefix on DNS
+    const h = host.trim().toLowerCase()
+    if (h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1') return true
+    return false
+  }
+  return isLoopbackHostname(parsed.hostname)
+}
+
+/**
+ * Canonical relay authority parser shared by config + pairing.
+ * Accepts bare `host`, `host:port`, `[ipv6]`, `[ipv6]:port`.
+ * Rejects whitespace, out-of-range ports, credentials, schemes, queries, fragments.
+ */
+export function parseRelayAuthority(input: string): RelayAuthority {
+  if (typeof input !== 'string') return { ok: false, error: 'Host must be a string' }
+  const raw = input.trim()
+  if (!raw) return { ok: false, error: 'Empty host' }
+  if (raw !== input.trim() || /\s/.test(raw)) {
+    return { ok: false, error: 'Host must not contain whitespace' }
+  }
+  if (raw.includes('/') || raw.includes('#') || raw.includes('?') || raw.includes('@')) {
+    return { ok: false, error: 'Host must not contain path, query, fragment, or credentials' }
+  }
+  if (raw.includes('://')) {
+    return { ok: false, error: 'Host must not include a URI scheme' }
+  }
+
+  let hostname: string
+  let port: number | null = null
+
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']')
+    if (end <= 1) return { ok: false, error: 'Invalid IPv6 host' }
+    hostname = raw.slice(1, end)
+    const rest = raw.slice(end + 1)
+    if (rest) {
+      if (!rest.startsWith(':') || rest.length === 1) {
+        return { ok: false, error: 'Invalid IPv6 host:port' }
+      }
+      const portText = rest.slice(1)
+      if (!/^\d{1,5}$/.test(portText)) return { ok: false, error: 'Invalid port' }
+      port = Number(portText)
+    }
+    if (!isValidIpv6Literal(hostname)) return { ok: false, error: 'Invalid IPv6 address' }
+  } else {
+    // host or host:port — last colon separates port only when host is not bare IPv6
+    const colon = raw.lastIndexOf(':')
+    if (colon > 0 && raw.indexOf(':') === colon && /^\d{1,5}$/.test(raw.slice(colon + 1))) {
+      hostname = raw.slice(0, colon)
+      port = Number(raw.slice(colon + 1))
+    } else if (raw.includes(':')) {
+      // Unbracketed IPv6 is ambiguous with host:port — require brackets
+      return { ok: false, error: 'IPv6 hosts must be wrapped in brackets' }
+    } else {
+      hostname = raw
+    }
+    // All-numeric dotted shapes that fail IPv4 must NOT fall through as DNS labels
+    // (e.g. 999.0.0.1 / 256.1.1.1 produce unusable wss:// URLs).
+    if (/^\d+(\.\d+)*$/.test(hostname)) {
+      if (!isValidIpv4(hostname)) {
+        return { ok: false, error: 'Invalid IPv4 address' }
+      }
+    } else if (!isValidDnsHostname(hostname)) {
+      return { ok: false, error: 'Invalid hostname' }
+    }
+  }
+
+  if (port != null && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+    return { ok: false, error: 'Port out of range (1–65535)' }
+  }
+
+  const host = port != null
+    ? hostname.includes(':')
+      ? `[${hostname}]:${port}`
+      : `${hostname}:${port}`
+    : hostname.includes(':')
+      ? `[${hostname}]`
+      : hostname
+
+  // Canonicalize through the same URL implementation WebSocket uses.
+  try {
+    void new URL(`wss://${host}/`)
+  } catch {
+    return { ok: false, error: 'Invalid host authority' }
+  }
+
+  return { ok: true, host, hostname, port }
+}
+
+export function validateRelayHost(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  return parseRelayAuthority(value).ok
+}
+
+export function normalizeLocalPath(path: unknown): string {
+  if (typeof path !== 'string' || path.length === 0) return '/'
+  const trimmed = path.trim()
+  if (!trimmed.startsWith('/')) return `/${trimmed}`
+  return trimmed
+}
+
+export function clientEndpointFor(config: Pick<RelayConfig, 'relayHost' | 'serverId'>): string | null {
+  if (!config.relayHost || !config.serverId) return null
+  const auth = parseRelayAuthority(config.relayHost)
+  if (!auth.ok || !validateServerId(config.serverId)) return null
+  return `wss://${auth.host}/s/${config.serverId}`
+}
+
+export function bridgeUrlFor(config: RelayConfig): string {
+  const auth = parseRelayAuthority(config.relayHost)
+  if (!auth.ok) throw new Error(auth.error)
+  const loopback = isLoopbackHostname(auth.hostname)
+  const allowInsecure = Boolean(config.allowInsecureLoopback) && loopback
+  const scheme = allowInsecure ? 'ws' : 'wss'
+  return `${scheme}://${auth.host}/_bridge`
+}
+
+export function normalizeConfig(input: Partial<RelayConfig> | null | undefined, fallbackServerId = ''): RelayConfig {
+  const base = { ...DEFAULT_CONFIG, ...(input ?? {}) }
+  let relayHost = typeof base.relayHost === 'string' ? base.relayHost.trim() : ''
+  if (relayHost) {
+    const auth = parseRelayAuthority(relayHost)
+    relayHost = auth.ok ? auth.host : ''
+  }
+  let serverId = typeof base.serverId === 'string' ? base.serverId.trim() : ''
+  if (!validateServerId(serverId)) {
+    serverId = validateServerId(fallbackServerId) ? fallbackServerId : suggestServerId(fallbackServerId || 'host')
+  }
+  const localOrcaPort =
+    typeof base.localOrcaPort === 'number' &&
+    Number.isInteger(base.localOrcaPort) &&
+    base.localOrcaPort > 0 &&
+    base.localOrcaPort <= 65535
+      ? base.localOrcaPort
+      : DEFAULT_CONFIG.localOrcaPort
+  const heartbeatIntervalMs =
+    typeof base.heartbeatIntervalMs === 'number' &&
+    Number.isFinite(base.heartbeatIntervalMs) &&
+    base.heartbeatIntervalMs >= 1000
+      ? Math.min(Math.floor(base.heartbeatIntervalMs), 300_000)
+      : DEFAULT_CONFIG.heartbeatIntervalMs
+  return {
+    relayHost,
+    serverId,
+    localOrcaPort,
+    localOrcaPath: normalizeLocalPath(base.localOrcaPath),
+    autoConnect: Boolean(base.autoConnect),
+    heartbeatIntervalMs,
+    allowInsecureLoopback: Boolean(base.allowInsecureLoopback)
+  }
+}
+
+export function statusLabel(status: BridgeStatus): string {
+  switch (status) {
+    case 'starting':
+      return 'Starting'
+    case 'connected':
+      return 'Connected'
+    case 'reconnecting':
+      return 'Reconnecting'
+    case 'error':
+      return 'Error'
+    case 'stopped':
+    default:
+      return 'Disconnected'
+  }
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'orcaTunnel.getState': { output: BridgeState }
+    'orcaTunnel.saveConfig': {
+      input: Partial<RelayConfig>
+      output: BridgeState
+    }
+    'orcaTunnel.setToken': {
+      input: { token: string }
+      output: BridgeState
+    }
+    'orcaTunnel.clearToken': { output: BridgeState }
+    'orcaTunnel.connect': { output: BridgeState }
+    'orcaTunnel.disconnect': { output: BridgeState }
+    'orcaTunnel.reconnect': { output: BridgeState }
+    'orcaTunnel.ping': { output: BridgeState & { latencyMs: number | null } }
+    'orcaTunnel.generatePairing': {
+      input: { platform?: 'desktop' | 'mobile' }
+      output: PairingResult
+    }
+    'orcaTunnel.rewritePairing': {
+      input: { pairing: string }
+      output: PairingResult
+    }
+    'orcaTunnel.clearLogs': { output: BridgeState }
+  }
+
+  interface PluginPanelEvents {
+    'orcaTunnel.state': BridgeState
+  }
+}

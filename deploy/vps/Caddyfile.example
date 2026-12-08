@@ -1,0 +1,7 @@
+# Single-domain HTTPS/WSS reverse proxy for orca-tunnel.
+# Host/systemd default upstream is loopback. Docker Compose overrides via env:
+#   ORCA_TUNNEL_DOMAIN=orca.example.com
+#   ORCA_TUNNEL_UPSTREAM=orca-tunnel:8787
+{$ORCA_TUNNEL_DOMAIN:orca.example.com} {
+	reverse_proxy {$ORCA_TUNNEL_UPSTREAM:127.0.0.1:8787}
+}

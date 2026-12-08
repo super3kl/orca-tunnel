@@ -1,0 +1,14 @@
+{
+  "name": "orca-tunnel-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Single-process WebSocket relay server for Orca Tunnel",
+  "main": "relay-server.mjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

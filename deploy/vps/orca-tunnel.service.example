@@ -1,0 +1,33 @@
+[Unit]
+Description=Orca Tunnel single-process WebSocket relay
+Documentation=https://github.com/super3kl/orca-tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/orca-tunnel/orca-tunnel.env
+WorkingDirectory=/opt/orca-tunnel/server
+ExecStart=/usr/bin/node /opt/orca-tunnel/server/relay-server.mjs
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+ReadWritePaths=
+ReadOnlyPaths=/opt/orca-tunnel
+
+[Install]
+WantedBy=multi-user.target

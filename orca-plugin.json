@@ -1,0 +1,96 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-tunnel",
+  "name": "Orca Tunnel",
+  "version": "0.1.0",
+  "description": "Self-hosted WebSocket relay: bridge your local Orca through a single-domain VPS for multi-machine pairing.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "orca-tunnel",
+        "title": "Orca Tunnel",
+        "icon": "plug",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "orca-tunnel.openPanel",
+        "title": "Orca Tunnel: Open Status Panel",
+        "when": "global"
+      },
+      {
+        "id": "orca-tunnel.connect",
+        "title": "Orca Tunnel: Connect",
+        "when": "global"
+      },
+      {
+        "id": "orca-tunnel.disconnect",
+        "title": "Orca Tunnel: Disconnect",
+        "when": "global"
+      },
+      {
+        "id": "orca-tunnel.reconnect",
+        "title": "Orca Tunnel: Reconnect",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "relayHost",
+        "title": "Relay host",
+        "description": "Public host or host:port for the VPS relay (e.g. orca.example.com).",
+        "type": "string",
+        "default": "",
+        "placeholder": "orca.example.com"
+      },
+      {
+        "key": "serverId",
+        "title": "Server ID",
+        "description": "Unique id for this machine under /s/<serverId>.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "localOrcaPort",
+        "title": "Local Orca port",
+        "description": "Local Orca WebSocket port to tunnel (default 6768).",
+        "type": "integer",
+        "default": 6768,
+        "minimum": 1,
+        "maximum": 65535
+      },
+      {
+        "key": "autoConnect",
+        "title": "Auto-connect",
+        "description": "Connect the bridge automatically when the plugin starts.",
+        "type": "boolean",
+        "default": false
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "orca-tunnel",
+        "text": "Orca Tunnel: Off",
+        "icon": "plug",
+        "tone": "neutral",
+        "tooltip": "Orca Tunnel — Click to open status panel",
+        "command": "orca-tunnel.openPanel"
+      }
+    ]
+  }
+}

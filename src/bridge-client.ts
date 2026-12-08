@@ -1,0 +1,1380 @@
+/**
+ * Pure TypeScript WebSocket bridge client.
+ * Uses Node built-in globalThis.WebSocket (injectable factory for tests).
+ */
+
+import net from 'node:net'
+import {
+  CLOSE,
+  encodeEnvelope,
+  decodeEnvelope,
+  makeCloseFrame,
+  makePingHeader,
+  makePongHeader,
+  sanitizeCloseCode,
+  truncateCloseReason,
+  WIRE_VERSION,
+  type WireHeader
+} from './wire.mjs'
+import { redactSecrets } from './pairing.ts'
+import {
+  bridgeUrlFor,
+  clientEndpointFor,
+  isLoopbackHostname,
+  type BridgeState,
+  type BridgeStatus,
+  type LogEntry,
+  type RelayConfig
+} from './protocol.ts'
+
+export type WebSocketLike = {
+  readonly readyState: number
+  readonly CONNECTING?: number
+  readonly OPEN?: number
+  readonly CLOSING?: number
+  readonly CLOSED?: number
+  binaryType: string
+  onopen: ((ev: unknown) => void) | null
+  onmessage: ((ev: { data: unknown }) => void) | null
+  onerror: ((ev: unknown) => void) | null
+  onclose: ((ev: { code: number; reason: string; wasClean?: boolean }) => void) | null
+  send(data: string | ArrayBuffer | Uint8Array): void
+  close(code?: number, reason?: string): void
+  ping?: () => void
+}
+
+export type WebSocketFactory = (url: string) => WebSocketLike
+
+export type BridgeClientOptions = {
+  config: RelayConfig
+  token: string
+  webSocketFactory?: WebSocketFactory
+  onStateChange?: (state: BridgeState) => void
+  now?: () => number
+  authTimeoutMs?: number
+  softDeathMs?: number
+  maxEarlyFrames?: number
+  maxEarlyBytes?: number
+  maxLogs?: number
+  backoffBaseMs?: number
+  backoffMaxMs?: number
+  /** Bound for abortable local dial while still CONNECTING (default 10s). */
+  localConnectTimeoutMs?: number
+}
+
+const WS_CONNECTING = 0
+const WS_OPEN = 1
+const WS_CLOSING = 2
+const WS_CLOSED = 3
+
+/** Graceful OPEN close fallback before hard-abort (dispose uses 0). */
+const LOCAL_CLOSE_GRACE_MS = 200
+/** Fallback destroy after writing HTTP 502 to a CONNECTING clientSock. */
+const REJECT_FLUSH_MS = 25
+
+const HTTP_502 =
+  'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'
+
+type Session = {
+  connectionId: string
+  local: WebSocketLike | null
+  early: { opcode: 'text' | 'binary'; payload: Uint8Array }[]
+  earlyBytes: number
+  opened: boolean
+  closed: boolean
+  /** Idempotent terminal path already ran. */
+  finalized: boolean
+  /** Hard-abort local dial/TCP (proxy destroy). Always set for local sessions. */
+  abortLocal: ((reason?: string) => void) | null
+  closeGraceTimer: ReturnType<typeof setTimeout> | null
+  clearConnectTimeout: (() => void) | null
+  clearDialTimers: (() => void) | null
+  markDialOpened: (() => void) | null
+}
+
+type AbortableDialHandle = {
+  abort: (reason?: string) => void
+  clearConnectTimeout: () => void
+  clearAllTimers: () => void
+  markOpened: () => void
+}
+
+/** Pending OPEN-close grace: cleared on real onclose, timer fire, or dispose. */
+type CloseGraceRecord = {
+  timer: ReturnType<typeof setTimeout>
+  abort: (reason?: string) => void
+  reason: string
+}
+
+function defaultFactory(url: string): WebSocketLike {
+  const WS = globalThis.WebSocket
+  if (!WS) throw new Error('globalThis.WebSocket is not available')
+  return new WS(url) as unknown as WebSocketLike
+}
+
+/**
+ * Tear down a dial/proxy socket. Prefer RST only while the stream is still fully open;
+ * resetAndDestroy on ended/half-closed sockets emits EINVAL on Node 22 (D1) and can
+ * strand TCPSocketWrap handles at 100% CPU — use ordinary destroy() there.
+ */
+export function killSocket(s: net.Socket | null | undefined, reset = true): void {
+  if (!s || s.destroyed) return
+  try {
+    const fullyOpen =
+      !s.readableEnded &&
+      !s.writableEnded &&
+      (s as net.Socket & { readyState?: string }).readyState === 'open'
+    if (
+      reset &&
+      fullyOpen &&
+      typeof s.resetAndDestroy === 'function'
+    ) {
+      s.resetAndDestroy()
+    } else {
+      s.destroy()
+    }
+  } catch {
+    try {
+      s.destroy()
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Wrap native WebSocket so abort can synthesize CLOSED/onclose.
+ * Node 22.23.5 undici leaves readyState at CONNECTING forever on failed handshakes
+ * (HTTP 502 / RST / ECONNREFUSED); Node 26 transitions normally.
+ */
+function wrapNativeLocalWs(real: WebSocketLike): WebSocketLike & { forceClose: (code?: number, reason?: string) => void } {
+  let forcedState: number | null = null
+  const wrap: WebSocketLike & { forceClose: (code?: number, reason?: string) => void } = {
+    get readyState() {
+      return forcedState ?? real.readyState
+    },
+    get binaryType() {
+      return real.binaryType
+    },
+    set binaryType(v: string) {
+      real.binaryType = v
+    },
+    onopen: null,
+    onmessage: null,
+    onerror: null,
+    onclose: null,
+    send(data: string | ArrayBuffer | Uint8Array) {
+      real.send(data)
+    },
+    close(code?: number, reason?: string) {
+      try {
+        real.close(code, reason)
+      } catch {
+        // ignore
+      }
+      wrap.forceClose(code ?? CLOSE.NORMAL, reason ?? '')
+    },
+    forceClose(code = 1006, reason = '') {
+      if (forcedState === WS_CLOSED) return
+      forcedState = WS_CLOSED
+      try {
+        wrap.onclose?.({ code, reason, wasClean: false })
+      } catch {
+        // ignore
+      }
+    }
+  }
+  real.onopen = (ev) => wrap.onopen?.(ev)
+  real.onmessage = (ev) => wrap.onmessage?.(ev)
+  real.onerror = (ev) => wrap.onerror?.(ev)
+  real.onclose = (ev) => {
+    forcedState = WS_CLOSED
+    try {
+      wrap.onclose?.(ev)
+    } catch {
+      // ignore
+    }
+  }
+  return wrap
+}
+
+/**
+ * 1-shot abortable loopback TCP proxy for native WHATWG WebSocket local dials.
+ * - Clean upstream HTTP rejections (403) must flush to clientSock (no RST) so Node 22 reaches CLOSED.
+ * - Abort before open writes HTTP 502 then ends clientSock so Node 22 leaves CONNECTING.
+ */
+function beginAbortableLoopbackDial(options: {
+  targetPort: number
+  path: string
+  connectTimeoutMs: number
+  onReady: (ws: WebSocketLike) => void
+  onUpstreamFailed?: (err: Error) => void
+  onTimeout?: () => void
+  onListenError?: (err: Error) => void
+}): AbortableDialHandle {
+  let aborted = false
+  let opened = false
+  let clientSock: net.Socket | null = null
+  let upstream: net.Socket | null = null
+  let ws: (WebSocketLike & { forceClose?: (code?: number, reason?: string) => void }) | null = null
+  let connectTimer: ReturnType<typeof setTimeout> | null = null
+  let rejectTimer: ReturnType<typeof setTimeout> | null = null
+  let failureNotified = false
+
+  const clearConnectTimeout = () => {
+    if (connectTimer) {
+      clearTimeout(connectTimer)
+      connectTimer = null
+    }
+  }
+
+  const clearRejectTimer = () => {
+    if (rejectTimer) {
+      clearTimeout(rejectTimer)
+      rejectTimer = null
+    }
+  }
+
+  const clearAllTimers = () => {
+    clearConnectTimeout()
+    clearRejectTimer()
+  }
+
+  const notifyFailure = (err: Error) => {
+    if (failureNotified || opened || aborted) return
+    failureNotified = true
+    options.onUpstreamFailed?.(err)
+  }
+
+  /** Write a clean HTTP 502 so Node 22 native WS leaves CONNECTING → CLOSED. */
+  const rejectClientWith502 = (sock: net.Socket) => {
+    clearRejectTimer()
+    if (sock.destroyed) return
+    const finishKill = () => {
+      clearRejectTimer()
+      killSocket(sock)
+    }
+    sock.once('close', () => clearRejectTimer())
+    sock.once('error', () => finishKill())
+    try {
+      if (sock.writable) {
+        sock.end(HTTP_502)
+        rejectTimer = setTimeout(finishKill, REJECT_FLUSH_MS)
+      } else {
+        finishKill()
+      }
+    } catch {
+      finishKill()
+    }
+  }
+
+  const closeProxyListener = () => {
+    try {
+      proxyServer.close()
+    } catch {
+      // ignore
+    }
+  }
+
+  const proxyServer = net.createServer((sock) => {
+    // Close listener on first connection so undici cannot open a second ghost TCP.
+    closeProxyListener()
+    if (aborted) {
+      rejectClientWith502(sock)
+      return
+    }
+    clientSock = sock
+    sock.on('error', () => {
+      // Peer reset; ensure upstream dies.
+      killSocket(upstream)
+    })
+    sock.on('close', () => {
+      if (!opened) killSocket(upstream)
+    })
+
+    const up = net.connect(options.targetPort, '127.0.0.1')
+    upstream = up
+    // Manual upstream→client forward (not up.pipe(sock)): stream.pipe destroys the
+    // destination on source error, which prevented HTTP 502 on ECONNREFUSED and left
+    // Node 22 native WS stuck at readyState 0. Clean upstream end still flushes bytes
+    // (HTTP 403) then sock.end() so the native handshake fails → CLOSED.
+    up.on('data', (chunk: Buffer) => {
+      if (sock.destroyed || !sock.writable) return
+      if (!sock.write(chunk) && !up.isPaused()) up.pause()
+    })
+    sock.on('drain', () => {
+      up.resume()
+    })
+    up.on('end', () => {
+      // Cause 1: flush complete (e.g. HTTP 403); end clientSock without RST.
+      if (!sock.destroyed && sock.writable) sock.end()
+    })
+    up.on('error', (err) => {
+      try {
+        sock.unpipe(up)
+      } catch {
+        // ignore
+      }
+      killSocket(up)
+      if (upstream === up) upstream = null
+      notifyFailure(err)
+    })
+    up.on('close', (hadError) => {
+      if (!hadError) return
+      if (!opened && !aborted) {
+        try {
+          sock.unpipe(up)
+        } catch {
+          // ignore
+        }
+        notifyFailure(new Error('upstream closed'))
+      }
+    })
+
+    // Client → upstream still uses pipe (request bytes).
+    sock.pipe(up)
+  })
+
+  const abort = (reason = 'aborted') => {
+    clearConnectTimeout()
+    if (aborted) {
+      clearRejectTimer()
+      return
+    }
+    aborted = true
+    closeProxyListener()
+
+    // Always destroy upstream immediately → physical local TCP 0.
+    killSocket(upstream)
+    upstream = null
+
+    if (opened) {
+      clearRejectTimer()
+      closeQuiet(ws, CLOSE.NORMAL, reason)
+      killSocket(clientSock)
+      clientSock = null
+      return
+    }
+
+    // Cause 2: abort while !opened — HTTP 502 for runtimes that observe handshake
+    // failure, plus forceClose so session.local reaches CLOSED on Node 22 undici.
+    const sock = clientSock
+    clientSock = null
+    if (sock && !sock.destroyed) {
+      try {
+        sock.unpipe()
+      } catch {
+        // ignore
+      }
+      rejectClientWith502(sock)
+    }
+    ws?.forceClose?.(1006, reason)
+  }
+
+  const markOpened = () => {
+    opened = true
+    clearConnectTimeout()
+  }
+
+  proxyServer.once('error', (err) => {
+    failureNotified = true
+    options.onListenError?.(err)
+    abort('proxy listen failed')
+  })
+
+  proxyServer.listen(0, '127.0.0.1', () => {
+    if (aborted) {
+      closeProxyListener()
+      return
+    }
+    const addr = proxyServer.address()
+    if (!addr || typeof addr === 'string') {
+      failureNotified = true
+      options.onListenError?.(new Error('proxy address unavailable'))
+      abort('proxy address unavailable')
+      return
+    }
+    const url = `ws://127.0.0.1:${addr.port}${options.path}`
+    try {
+      ws = wrapNativeLocalWs(defaultFactory(url))
+      ws.binaryType = 'arraybuffer'
+      options.onReady(ws)
+    } catch (err) {
+      failureNotified = true
+      options.onListenError?.(err instanceof Error ? err : new Error(String(err)))
+      abort('local dial failed')
+    }
+  })
+
+  connectTimer = setTimeout(() => {
+    connectTimer = null
+    if (aborted || opened) return
+    // BridgeClient finalize (onTimeout) calls abort; keep a direct abort as safety net.
+    options.onTimeout?.()
+    if (!aborted) abort('local connect timeout')
+  }, options.connectTimeoutMs)
+
+  return { abort, clearConnectTimeout, clearAllTimers, markOpened }
+}
+
+function toUint8Array(data: unknown): Uint8Array {
+  if (data instanceof Uint8Array) return data
+  if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  if (typeof data === 'string') return new TextEncoder().encode(data)
+  if (ArrayBuffer.isView(data)) {
+    const view = data as ArrayBufferView
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+  }
+  throw new TypeError('unsupported binary message')
+}
+
+/**
+ * Map an RFC/wire close code to one accepted by the WHATWG WebSocket client API
+ * (only 1000 or 3000–4999). Native Node WebSocket throws on 1001/1009/1011/1013 etc.
+ */
+export function toNativeClientClose(
+  code: number,
+  reason = ''
+): { code: number; reason: string } {
+  const sanitized = sanitizeCloseCode(code, CLOSE.NORMAL)
+  const text = truncateCloseReason(reason)
+  if (sanitized === 1000 || (sanitized >= 3000 && sanitized <= 4999)) {
+    return { code: sanitized, reason: text }
+  }
+  const mappedReason = text
+    ? truncateCloseReason(`${text} (mapped from ${sanitized})`)
+    : truncateCloseReason(`mapped from ${sanitized}`)
+  return { code: CLOSE.NORMAL, reason: mappedReason }
+}
+
+function closeQuiet(ws: WebSocketLike | null | undefined, code: number = CLOSE.NORMAL, reason = ''): void {
+  if (!ws) return
+  const anyWs = ws as WebSocketLike & { terminate?: () => void }
+  try {
+    if (typeof anyWs.terminate === 'function' && ws.readyState === WS_CONNECTING) {
+      anyWs.terminate()
+      return
+    }
+  } catch {
+    // fall through to close()
+  }
+  if (ws.readyState !== WS_CONNECTING && ws.readyState !== WS_OPEN) return
+  const mapped = toNativeClientClose(code, reason)
+  try {
+    ws.close(mapped.code, mapped.reason)
+  } catch {
+    try {
+      ws.close(CLOSE.NORMAL)
+    } catch {
+      try {
+        ws.close()
+      } catch {
+        try {
+          anyWs.terminate?.()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+export class BridgeClient {
+  private config: RelayConfig
+  private token: string
+  private readonly wsFactory: WebSocketFactory
+  private readonly usesCustomFactory: boolean
+  private readonly onStateChange?: (state: BridgeState) => void
+  private readonly now: () => number
+  private readonly authTimeoutMs: number
+  private readonly softDeathMs: number
+  private readonly maxEarlyFrames: number
+  private readonly maxEarlyBytes: number
+  private readonly maxLogs: number
+  private readonly backoffBaseMs: number
+  private readonly backoffMaxMs: number
+  private readonly localConnectTimeoutMs: number
+
+  private status: BridgeStatus = 'stopped'
+  private latencyMs: number | null = null
+  private connectedAt: number | null = null
+  private lastError: string | null = null
+  private logs: LogEntry[] = []
+  private sessions = new Map<string, Session>()
+
+  private bridge: WebSocketLike | null = null
+  private opGen = 0
+  private disposed = false
+  private intentionalStop = false
+  private reconnectAttempt = 0
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private authTimer: ReturnType<typeof setTimeout> | null = null
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private softDeathTimer: ReturnType<typeof setTimeout> | null = null
+  private awaitingPong = false
+  private lastPingTs: number | null = null
+  /** Settles the in-flight openBridge promise exactly once on teardown/cancel. */
+  private pendingOpenSettle: (() => void) | null = null
+  /** OPEN-local close-grace timers retained after session map delete (C2). */
+  private pendingCloseGrace = new Set<CloseGraceRecord>()
+
+  constructor(options: BridgeClientOptions) {
+    this.config = options.config
+    this.token = options.token
+    this.usesCustomFactory = Boolean(options.webSocketFactory)
+    this.wsFactory = options.webSocketFactory ?? defaultFactory
+    this.onStateChange = options.onStateChange
+    this.now = options.now ?? Date.now
+    this.authTimeoutMs = options.authTimeoutMs ?? 8000
+    this.softDeathMs = options.softDeathMs ?? Math.max(options.config.heartbeatIntervalMs * 2.5, 15_000)
+    this.maxEarlyFrames = options.maxEarlyFrames ?? 64
+    this.maxEarlyBytes = options.maxEarlyBytes ?? 4 * 1024 * 1024
+    this.maxLogs = options.maxLogs ?? 120
+    this.backoffBaseMs = options.backoffBaseMs ?? 500
+    this.backoffMaxMs = options.backoffMaxMs ?? 30_000
+    this.localConnectTimeoutMs = options.localConnectTimeoutMs ?? 10_000
+  }
+
+  getState(): BridgeState {
+    return {
+      status: this.status,
+      config: { ...this.config },
+      hasToken: this.token.length > 0,
+      latencyMs: this.latencyMs,
+      connectedAt: this.connectedAt,
+      activeSessions: this.sessions.size,
+      lastError: this.lastError,
+      clientEndpoint: clientEndpointFor(this.config),
+      logs: this.logs.slice()
+    }
+  }
+
+  updateConfig(config: RelayConfig): void {
+    this.config = config
+    this.emit()
+  }
+
+  setToken(token: string): void {
+    this.token = token
+    this.emit()
+  }
+
+  clearLogs(): void {
+    this.logs = []
+    this.emit()
+  }
+
+  async connect(): Promise<BridgeState> {
+    if (this.disposed) return this.getState()
+    this.intentionalStop = false
+    const gen = ++this.opGen
+    this.clearReconnectTimer()
+    this.teardownBridge('connect')
+    this.setStatus('starting', null)
+    await this.openBridge(gen)
+    return this.getState()
+  }
+
+  async disconnect(): Promise<BridgeState> {
+    this.intentionalStop = true
+    this.opGen++
+    this.clearReconnectTimer()
+    this.teardownBridge('disconnect')
+    this.connectedAt = null
+    this.latencyMs = null
+    this.setStatus('stopped', null)
+    return this.getState()
+  }
+
+  async reconnect(): Promise<BridgeState> {
+    if (this.disposed) return this.getState()
+    this.intentionalStop = false
+    const gen = ++this.opGen
+    this.clearReconnectTimer()
+    this.teardownBridge('reconnect')
+    this.setStatus('starting', null)
+    await this.openBridge(gen)
+    return this.getState()
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true
+    this.intentionalStop = true
+    this.opGen++
+    this.clearReconnectTimer()
+    this.teardownBridge('dispose')
+    // C2: sessions already removed may still hold close-grace timers — clear/force-abort all.
+    this.clearAllPendingCloseGrace(true)
+    this.connectedAt = null
+    this.latencyMs = null
+    this.status = 'stopped'
+  }
+
+  /** On-demand app-level ping for UI "Test Latency". */
+  ping(): void {
+    if (!this.bridge || this.bridge.readyState !== WS_OPEN || this.status !== 'connected') return
+    this.sendPing()
+  }
+
+  private async openBridge(gen: number): Promise<void> {
+    if (this.disposed || gen !== this.opGen) return
+    if (!this.token) {
+      this.setStatus('error', 'Auth token is required')
+      return
+    }
+    if (!this.config.relayHost) {
+      this.setStatus('error', 'relayHost is required')
+      return
+    }
+
+    let url: string
+    try {
+      url = this.assertBridgeUrl(bridgeUrlFor(this.config))
+    } catch (err) {
+      this.setStatus('error', err instanceof Error ? err.message : String(err))
+      return
+    }
+
+    let ws: WebSocketLike
+    try {
+      ws = this.wsFactory(url)
+    } catch (err) {
+      this.setStatus('error', this.redact(err instanceof Error ? err.message : String(err)))
+      return
+    }
+    if (gen !== this.opGen || this.disposed) {
+      closeQuiet(ws)
+      return
+    }
+
+    this.bridge = ws
+    ws.binaryType = 'arraybuffer'
+    // Prevent `ws` from throwing on early terminate during connect/disconnect races.
+    const anyWs = ws as WebSocketLike & { on?: (ev: string, fn: (...args: unknown[]) => void) => void }
+    if (typeof anyWs.on === 'function') {
+      anyWs.on('error', () => {
+        /* surfaced via onclose / onerror */
+      })
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        if (this.pendingOpenSettle === finish) this.pendingOpenSettle = null
+        resolve()
+      }
+      this.pendingOpenSettle = finish
+
+      this.authTimer = setTimeout(() => {
+        if (gen !== this.opGen) return finish()
+        this.log('warn', 'Bridge auth timed out')
+        closeQuiet(ws, CLOSE.AUTH_TIMEOUT, 'auth timeout')
+        // Stay in starting until onclose decides; do not flash error on initial connect.
+        finish()
+      }, this.authTimeoutMs)
+
+      ws.onopen = () => {
+        if (gen !== this.opGen || this.bridge !== ws) return
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'auth',
+              v: 1,
+              token: this.token,
+              serverId: this.config.serverId
+            })
+          )
+        } catch (err) {
+          this.log('error', `Failed to send auth: ${err instanceof Error ? err.message : String(err)}`)
+          closeQuiet(ws, CLOSE.INTERNAL_ERROR, 'auth send failed')
+          finish()
+        }
+      }
+
+      ws.onmessage = (ev) => {
+        if (gen !== this.opGen || this.bridge !== ws) return
+        void this.onBridgeMessage(ws, gen, ev.data).then((authed) => {
+          if (authed) finish()
+        })
+      }
+
+      ws.onerror = () => {
+        // Errors surface via onclose; keep starting (no error flash).
+        this.log('debug', 'Bridge socket error event')
+      }
+
+      ws.onclose = (ev) => {
+        if (this.authTimer) {
+          clearTimeout(this.authTimer)
+          this.authTimer = null
+        }
+        if (gen !== this.opGen) return finish()
+        if (this.bridge === ws) this.bridge = null
+        this.handleBridgeClose(gen, ev.code, ev.reason)
+        finish()
+      }
+    })
+  }
+
+  private assertBridgeUrl(url: string): string {
+    if (url.startsWith('ws://') || url.startsWith('wss://')) {
+      let parsed: URL
+      try {
+        parsed = new URL(url)
+      } catch {
+        throw new Error('Invalid bridge URL')
+      }
+      if (parsed.protocol === 'ws:') {
+        // URL.hostname for IPv6 is bracketed (`[::1]`); isLoopbackHostname normalizes.
+        if (!isLoopbackHostname(parsed.hostname)) {
+          throw new Error('Plaintext ws:// is only allowed for loopback hosts')
+        }
+        if (!this.config.allowInsecureLoopback) {
+          throw new Error('allowInsecureLoopback is required for ws:// loopback')
+        }
+      } else if (parsed.protocol !== 'wss:') {
+        throw new Error('Bridge URL must use wss:// (or ws:// loopback in tests)')
+      }
+    } else {
+      throw new Error('Bridge URL must use wss:// (or ws:// loopback in tests)')
+    }
+    if (url.includes('token=')) {
+      throw new Error('Token must never appear in the bridge URL')
+    }
+    return url
+  }
+
+  private async onBridgeMessage(ws: WebSocketLike, gen: number, data: unknown): Promise<boolean> {
+    if (gen !== this.opGen || this.bridge !== ws) return false
+
+    // Auth is a JSON text frame. With binaryType=arraybuffer some runtimes still
+    // deliver text as string; others box it as ArrayBuffer/Uint8Array.
+    if (typeof data === 'string') {
+      return this.handleAuthOrText(ws, gen, data)
+    }
+
+    let bytes: Uint8Array
+    try {
+      bytes = toUint8Array(data)
+    } catch (err) {
+      this.log('warn', `Bad bridge message: ${err instanceof Error ? err.message : String(err)}`)
+      return false
+    }
+
+    // Heuristic: small JSON starting with '{' is control/auth text, not an envelope
+    if (bytes.byteLength > 0 && bytes.byteLength < 4096 && bytes[0] === 0x7b) {
+      try {
+        const text = new TextDecoder().decode(bytes)
+        if (text.trimStart().startsWith('{')) {
+          return this.handleAuthOrText(ws, gen, text)
+        }
+      } catch {
+        // fall through to binary decode
+      }
+    }
+
+    // Binary envelope
+    try {
+      const { header, payload } = decodeEnvelope(bytes)
+      this.handleEnvelope(ws, gen, header, payload)
+    } catch (err) {
+      this.log('warn', `Bad envelope: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    return this.status === 'connected'
+  }
+
+  private handleAuthOrText(ws: WebSocketLike, gen: number, text: string): boolean {
+    let msg: unknown
+    try {
+      msg = JSON.parse(text)
+    } catch {
+      // Might be a binary frame delivered as string in some mocks — ignore
+      return false
+    }
+    if (!msg || typeof msg !== 'object') return false
+    const m = msg as Record<string, unknown>
+    if (m.type === 'auth_ok' && m.v === 1) {
+      if (this.authTimer) {
+        clearTimeout(this.authTimer)
+        this.authTimer = null
+      }
+      if (gen !== this.opGen) return false
+      this.reconnectAttempt = 0
+      this.connectedAt = this.now()
+      this.lastError = null
+      this.setStatus('connected', null)
+      this.startHeartbeat()
+      this.log('info', `Authenticated as ${this.config.serverId}`)
+      return true
+    }
+    if (m.type === 'auth_err') {
+      this.log('error', `Auth rejected: ${String(m.error ?? 'unauthorized')}`)
+      closeQuiet(ws, CLOSE.UNAUTHORIZED, 'unauthorized')
+      return true
+    }
+    return false
+  }
+
+  private handleEnvelope(
+    ws: WebSocketLike,
+    gen: number,
+    header: WireHeader,
+    payload: Uint8Array
+  ): void {
+    if (gen !== this.opGen || this.bridge !== ws) return
+    switch (header.type) {
+      case 'open':
+        if (header.connectionId) this.openSession(header.connectionId)
+        break
+      case 'data':
+        if (header.connectionId && header.opcode) {
+          this.forwardToLocal(header.connectionId, header.opcode, payload)
+        }
+        break
+      case 'close':
+        if (header.connectionId) {
+          this.closeSession(header.connectionId, header.code, header.reason, false)
+        }
+        break
+      case 'ping':
+        this.sendBinary(makePongHeader(typeof header.ts === 'number' ? header.ts : this.now()))
+        break
+      case 'pong':
+        this.onPong(header)
+        break
+      default:
+        break
+    }
+  }
+
+  private openSession(connectionId: string): void {
+    if (this.sessions.has(connectionId)) return
+    const session: Session = {
+      connectionId,
+      local: null,
+      early: [],
+      earlyBytes: 0,
+      opened: false,
+      closed: false,
+      finalized: false,
+      abortLocal: null,
+      closeGraceTimer: null,
+      clearConnectTimeout: null,
+      clearDialTimers: null,
+      markDialOpened: null
+    }
+    this.sessions.set(connectionId, session)
+    this.emit()
+
+    const path = this.config.localOrcaPath.startsWith('/')
+      ? this.config.localOrcaPath
+      : `/${this.config.localOrcaPath}`
+    const localUrl = `ws://127.0.0.1:${this.config.localOrcaPort}${path}`
+
+    const attachLocal = (local: WebSocketLike) => {
+      if (session.finalized || session.closed) {
+        session.abortLocal?.('session closed')
+        return
+      }
+      session.local = local
+      local.binaryType = 'arraybuffer'
+      this.wireLocalHandlers(session, local)
+    }
+
+    const failLocal = (why: string) => {
+      this.log('warn', `Local dial failed: ${why}`)
+      this.finalizeLocalSession(session, {
+        notifyRelay: true,
+        code: CLOSE.TRY_AGAIN_LATER,
+        reason: 'local runtime unavailable'
+      })
+    }
+
+    if (this.usesCustomFactory) {
+      let local: WebSocketLike
+      try {
+        local = this.wsFactory(localUrl)
+      } catch (err) {
+        failLocal(err instanceof Error ? err.message : String(err))
+        return
+      }
+      session.abortLocal = (reason = 'aborted') => {
+        const anyWs = local as WebSocketLike & { terminate?: () => void }
+        try {
+          if (typeof anyWs.terminate === 'function') {
+            anyWs.terminate()
+            return
+          }
+        } catch {
+          // fall through
+        }
+        closeQuiet(local, CLOSE.NORMAL, reason)
+      }
+      attachLocal(local)
+      return
+    }
+
+    // Default native factory: abortable 1-shot loopback proxy (A1/B1).
+    const handle = beginAbortableLoopbackDial({
+      targetPort: this.config.localOrcaPort,
+      path,
+      connectTimeoutMs: this.localConnectTimeoutMs,
+      onReady: (ws) => attachLocal(ws),
+      onUpstreamFailed: (err) => failLocal(err.message),
+      onTimeout: () => failLocal('local connect timeout'),
+      onListenError: (err) => failLocal(err.message)
+    })
+    session.abortLocal = (reason) => handle.abort(reason)
+    session.clearConnectTimeout = () => handle.clearConnectTimeout()
+    session.clearDialTimers = () => handle.clearAllTimers()
+    session.markDialOpened = () => handle.markOpened()
+  }
+
+  private wireLocalHandlers(session: Session, local: WebSocketLike): void {
+    const connectionId = session.connectionId
+
+    local.onopen = () => {
+      session.clearConnectTimeout?.()
+      if (session.finalized || session.closed) return
+      session.markDialOpened?.()
+      session.opened = true
+      for (const frame of session.early) {
+        try {
+          if (frame.opcode === 'text') {
+            local.send(new TextDecoder().decode(frame.payload))
+          } else {
+            local.send(frame.payload)
+          }
+        } catch {
+          // ignore flush errors
+        }
+      }
+      session.early = []
+      session.earlyBytes = 0
+      this.emit()
+    }
+
+    local.onmessage = (ev) => {
+      if (session.closed || session.finalized) return
+      try {
+        if (typeof ev.data === 'string') {
+          const payload = new TextEncoder().encode(ev.data)
+          this.sendBinary({
+            v: WIRE_VERSION,
+            type: 'data',
+            connectionId,
+            opcode: 'text'
+          }, payload)
+        } else {
+          const payload = toUint8Array(ev.data)
+          this.sendBinary({
+            v: WIRE_VERSION,
+            type: 'data',
+            connectionId,
+            opcode: 'binary'
+          }, payload)
+        }
+      } catch (err) {
+        this.log('warn', `Forward local->bridge failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    local.onerror = () => {
+      session.clearConnectTimeout?.()
+      this.log('debug', `Local WS error for ${connectionId}`)
+      // C1: Node 22 may emit onerror for HTTP 403 without a following onclose.
+      if (!session.opened && !session.finalized) {
+        this.finalizeLocalSession(session, {
+          notifyRelay: true,
+          code: CLOSE.TRY_AGAIN_LATER,
+          reason: 'local runtime unavailable'
+        })
+      }
+    }
+
+    local.onclose = (ev) => {
+      session.clearConnectTimeout?.()
+      // C2: always clear close-grace before the finalized early-return.
+      this.clearSessionCloseGrace(session)
+      if (session.finalized) return
+      if (!session.opened) {
+        this.finalizeLocalSession(session, {
+          notifyRelay: true,
+          code: CLOSE.TRY_AGAIN_LATER,
+          reason: 'local runtime unavailable'
+        })
+      } else {
+        this.finalizeLocalSession(session, {
+          notifyRelay: true,
+          code: sanitizeCloseCode(ev.code),
+          reason: truncateCloseReason(ev.reason),
+          // Transport already closing; still abort proxy sides.
+          abortTransport: true
+        })
+      }
+    }
+  }
+
+  private forwardToLocal(
+    connectionId: string,
+    opcode: 'text' | 'binary',
+    payload: Uint8Array
+  ): void {
+    const session = this.sessions.get(connectionId)
+    if (!session || session.closed || session.finalized) return
+    const local = session.local
+    if (!local || !session.opened || local.readyState === WS_CONNECTING) {
+      if (session.early.length >= this.maxEarlyFrames || session.earlyBytes + payload.byteLength > this.maxEarlyBytes) {
+        this.log('warn', `Early frame buffer exceeded for ${connectionId}`)
+        this.closeSession(connectionId, CLOSE.MESSAGE_TOO_BIG, 'early buffer exceeded', true)
+        return
+      }
+      session.early.push({ opcode, payload })
+      session.earlyBytes += payload.byteLength
+      return
+    }
+    if (local.readyState !== WS_OPEN) return
+    try {
+      if (opcode === 'text') local.send(new TextDecoder().decode(payload))
+      else local.send(payload)
+    } catch (err) {
+      this.log('warn', `Forward bridge->local failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  private closeSession(
+    connectionId: string,
+    code: unknown,
+    reason: unknown,
+    notifyBridge: boolean
+  ): void {
+    const session = this.sessions.get(connectionId)
+    if (!session || session.finalized) return
+    this.finalizeLocalSession(session, {
+      notifyRelay: notifyBridge,
+      code: sanitizeCloseCode(code),
+      reason: truncateCloseReason(reason)
+    })
+  }
+
+  /**
+   * Idempotent terminal path for every local-session failure/teardown (B1/B2).
+   * Clears timers, removes the session, optionally notifies the relay once, aborts proxy.
+   */
+  private finalizeLocalSession(
+    session: Session,
+    opts: {
+      notifyRelay: boolean
+      code?: number
+      reason?: string
+      abortTransport?: boolean
+      forceAbort?: boolean
+    }
+  ): void {
+    if (session.finalized) {
+      session.clearConnectTimeout?.()
+      session.clearDialTimers?.()
+      this.clearSessionCloseGrace(session)
+      return
+    }
+    session.finalized = true
+    session.closed = true
+
+    // B2: clear connect + reject timers before deleting the session.
+    session.clearConnectTimeout?.()
+    session.clearConnectTimeout = null
+    session.clearDialTimers?.()
+    session.clearDialTimers = null
+    this.clearSessionCloseGrace(session)
+
+    session.early = []
+    session.earlyBytes = 0
+
+    const connectionId = session.connectionId
+    const local = session.local
+    const abort = session.abortLocal
+    const opened = session.opened
+    session.local = null
+    session.abortLocal = null
+    this.sessions.delete(connectionId)
+
+    if (opts.notifyRelay) {
+      this.sendCloseToBridge(
+        connectionId,
+        opts.code ?? CLOSE.TRY_AGAIN_LATER,
+        opts.reason ?? 'local runtime unavailable'
+      )
+    }
+
+    const reason = opts.reason ?? 'local runtime unavailable'
+    const abortTransport = opts.abortTransport !== false
+    if (abortTransport) {
+      if (!opened && local && local.readyState === WS_CONNECTING) {
+        abort?.(reason)
+      } else if (!opened) {
+        abort?.(reason)
+      } else if (local) {
+        closeQuiet(local, opts.code ?? CLOSE.NORMAL, reason)
+        // If already CLOSING/CLOSED (e.g. finalize invoked from onclose), abort immediately —
+        // arming grace after onclose leaves an orphan 200ms timer (C2).
+        if (opts.forceAbort || !abort || local.readyState !== WS_OPEN) {
+          abort?.(reason)
+        } else {
+          const record: CloseGraceRecord = {
+            timer: setTimeout(() => {
+              this.pendingCloseGrace.delete(record)
+              session.closeGraceTimer = null
+              abort(reason)
+            }, LOCAL_CLOSE_GRACE_MS),
+            abort,
+            reason
+          }
+          session.closeGraceTimer = record.timer
+          this.pendingCloseGrace.add(record)
+        }
+      } else {
+        abort?.(reason)
+      }
+    }
+
+    this.emit()
+  }
+
+  private clearSessionCloseGrace(session: Session): void {
+    const timer = session.closeGraceTimer
+    if (!timer) return
+    clearTimeout(timer)
+    session.closeGraceTimer = null
+    for (const rec of this.pendingCloseGrace) {
+      if (rec.timer === timer) {
+        this.pendingCloseGrace.delete(rec)
+        break
+      }
+    }
+  }
+
+  private clearAllPendingCloseGrace(forceAbort: boolean): void {
+    for (const rec of [...this.pendingCloseGrace]) {
+      clearTimeout(rec.timer)
+      this.pendingCloseGrace.delete(rec)
+      if (forceAbort) {
+        try {
+          rec.abort(rec.reason)
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /** Tear down all sessions (bridge drop / dispose / disconnect). */
+  private teardownSession(
+    session: Session,
+    code: number,
+    reason: string,
+    opts: { forceAbort: boolean }
+  ): void {
+    this.finalizeLocalSession(session, {
+      notifyRelay: false,
+      code,
+      reason,
+      forceAbort: opts.forceAbort
+    })
+  }
+
+  private sendCloseToBridge(connectionId: string, code: unknown, reason: unknown): void {
+    const { header, payload } = makeCloseFrame(connectionId, code, reason)
+    this.sendBinary(header, payload)
+  }
+
+  private sendBinary(header: object, payload?: Uint8Array): void {
+    const ws = this.bridge
+    if (!ws || ws.readyState !== WS_OPEN) return
+    try {
+      ws.send(encodeEnvelope(header, payload))
+    } catch (err) {
+      this.log('warn', `Bridge send failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  private sendPing(): void {
+    const ts = this.now()
+    this.lastPingTs = ts
+    this.awaitingPong = true
+    this.sendBinary(makePingHeader(ts))
+    this.armSoftDeath()
+  }
+
+  private onPong(header: WireHeader): void {
+    this.awaitingPong = false
+    this.clearSoftDeath()
+    const ts = typeof header.ts === 'number' ? header.ts : this.lastPingTs
+    if (typeof ts === 'number') {
+      this.latencyMs = Math.max(0, this.now() - ts)
+      this.emit()
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat()
+    const interval = this.config.heartbeatIntervalMs
+    if (interval <= 0) return
+    this.heartbeatTimer = setInterval(() => {
+      if (this.status !== 'connected') return
+      if (this.awaitingPong) {
+        this.log('warn', 'Heartbeat pong timeout; reconnecting')
+        this.forceReconnect('heartbeat timeout')
+        return
+      }
+      this.sendPing()
+    }, interval)
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+    this.clearSoftDeath()
+    this.awaitingPong = false
+  }
+
+  private armSoftDeath(): void {
+    this.clearSoftDeath()
+    this.softDeathTimer = setTimeout(() => {
+      if (!this.awaitingPong) return
+      this.log('warn', 'Soft-death timeout; reconnecting')
+      this.forceReconnect('soft-death timeout')
+    }, this.softDeathMs)
+  }
+
+  private clearSoftDeath(): void {
+    if (this.softDeathTimer) {
+      clearTimeout(this.softDeathTimer)
+      this.softDeathTimer = null
+    }
+  }
+
+  private forceReconnect(reason: string): void {
+    if (this.intentionalStop || this.disposed) return
+    const gen = ++this.opGen
+    this.teardownBridge('force-reconnect')
+    this.connectedAt = null
+    this.scheduleReconnect(gen, reason)
+  }
+
+  private handleBridgeClose(gen: number, code: number, reason: string): void {
+    this.stopHeartbeat()
+    // Bridge is gone — force-abort locals (no close-grace orphan timers).
+    this.closeAllSessions(true)
+    this.connectedAt = null
+    this.latencyMs = null
+
+    if (this.disposed || this.intentionalStop || gen !== this.opGen) {
+      if (!this.disposed && this.intentionalStop) this.setStatus('stopped', null)
+      return
+    }
+
+    // Terminal auth failures — stop reconnecting
+    if (code === CLOSE.UNAUTHORIZED || code === CLOSE.SUPERSEDED) {
+      const msg =
+        code === CLOSE.UNAUTHORIZED
+          ? 'Unauthorized (4001)'
+          : 'Superseded by another bridge (4009)'
+      this.setStatus('error', msg)
+      this.log('error', msg)
+      return
+    }
+
+    this.scheduleReconnect(gen, reason || `bridge closed (${code})`)
+  }
+
+  private scheduleReconnect(gen: number, reason: string): void {
+    if (this.disposed || this.intentionalStop || gen !== this.opGen) return
+    this.setStatus('reconnecting', reason)
+    this.clearReconnectTimer()
+    const attempt = this.reconnectAttempt++
+    const exp = Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** Math.min(attempt, 8))
+    const jitter = Math.floor(Math.random() * Math.max(100, exp * 0.2))
+    const delay = Math.min(this.backoffMaxMs, exp + jitter)
+    this.log('info', `Reconnecting in ${delay}ms (${reason})`)
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null
+      if (this.disposed || this.intentionalStop || gen !== this.opGen) return
+      const next = ++this.opGen
+      this.setStatus('starting', null)
+      void this.openBridge(next)
+    }, delay)
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+  }
+
+  private closeAllSessions(forceAbort = false): void {
+    for (const [, session] of [...this.sessions]) {
+      this.teardownSession(session, CLOSE.TRY_AGAIN_LATER, 'bridge unavailable', { forceAbort })
+    }
+  }
+
+  private settlePendingOpen(): void {
+    const finish = this.pendingOpenSettle
+    this.pendingOpenSettle = null
+    if (finish) finish()
+  }
+
+  private teardownBridge(why: string): void {
+    // Settle any in-flight connect/reconnect BEFORE nulling handlers / clearing timers
+    // so cancelled openBridge promises never hang permanently (F5).
+    this.settlePendingOpen()
+    if (this.authTimer) {
+      clearTimeout(this.authTimer)
+      this.authTimer = null
+    }
+    this.stopHeartbeat()
+    const forceAbort = why === 'dispose' || why === 'disconnect'
+    this.closeAllSessions(forceAbort)
+    if (forceAbort) this.clearAllPendingCloseGrace(true)
+    const ws = this.bridge
+    this.bridge = null
+    if (ws) {
+      ws.onopen = null
+      ws.onmessage = null
+      ws.onerror = null
+      ws.onclose = null
+      closeQuiet(ws, CLOSE.NORMAL, 'closing')
+    }
+  }
+
+  private setStatus(status: BridgeStatus, error: string | null): void {
+    this.status = status
+    if (error != null) this.lastError = this.redact(error)
+    else if (status === 'connected' || status === 'stopped' || status === 'starting') {
+      if (status !== 'starting') this.lastError = status === 'connected' ? null : this.lastError
+      if (status === 'connected') this.lastError = null
+    }
+    this.emit()
+  }
+
+  private emit(): void {
+    this.onStateChange?.(this.getState())
+  }
+
+  private log(level: LogEntry['level'], message: string): void {
+    const entry: LogEntry = { at: this.now(), level, message: this.redact(message) }
+    this.logs.push(entry)
+    if (this.logs.length > this.maxLogs) {
+      this.logs.splice(0, this.logs.length - this.maxLogs)
+    }
+    this.emit()
+  }
+
+  private redact(message: string): string {
+    return redactSecrets(message, [this.token].filter(Boolean))
+  }
+}

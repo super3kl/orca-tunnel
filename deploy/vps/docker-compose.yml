@@ -1,0 +1,41 @@
+# Ready-to-run orca-tunnel on loopback + optional Caddy TLS profile.
+services:
+  orca-tunnel:
+    build:
+      context: ../..
+      dockerfile: server/Dockerfile
+    image: orca-tunnel:0.1.0
+    restart: unless-stopped
+    environment:
+      ORCA_TUNNEL_BIND: "0.0.0.0"
+      ORCA_TUNNEL_PORT: "8787"
+      ORCA_TUNNEL_TOKEN: "${ORCA_TUNNEL_TOKEN:?set ORCA_TUNNEL_TOKEN}"
+    ports:
+      - "127.0.0.1:8787:8787"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["caddy"]
+    restart: unless-stopped
+    environment:
+      ORCA_TUNNEL_DOMAIN: "${ORCA_TUNNEL_DOMAIN:-orca.example.com}"
+      # Reach the relay over the Compose network (NOT 127.0.0.1 inside this container).
+      ORCA_TUNNEL_UPSTREAM: "orca-tunnel:8787"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - orca-tunnel
+
+volumes:
+  caddy_data:
+  caddy_config:

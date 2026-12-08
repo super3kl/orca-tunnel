@@ -1,0 +1,1877 @@
+import http from 'node:http'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+// @ts-expect-error no local typings for ws wrapper
+import { WebSocket, WebSocketServer } from '../server/node_modules/ws/wrapper.mjs'
+// @ts-expect-error relay-server is plain .mjs
+import { createRelayServer } from '../server/relay-server.mjs'
+import { BridgeClient, killSocket, toNativeClientClose, type WebSocketLike } from './bridge-client.ts'
+import net from 'node:net'
+import {
+  encodeBase64Url,
+  normalizeRelayHostInput,
+  parsePairingPayload,
+  redactSecrets,
+  rewritePairingEndpoint
+} from './pairing.ts'
+import {
+  bridgeUrlFor,
+  isLoopbackHostname,
+  normalizeConfig,
+  parseRelayAuthority
+} from './protocol.ts'
+import { CLOSE, decodeEnvelope, encodeEnvelope, truncateCloseReason, WIRE_VERSION } from './wire.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import * as main from './worker.ts'
+import {
+  orcaPairArgs,
+  setWorkerOptions,
+  deactivate as workerDeactivate
+} from './worker.ts'
+
+const TOKEN = 'e2e-token-abcdef0123456789'
+const SERVER_ID = 'e2e-machine'
+
+function forceExitUnderOrca(): void {
+  if (process.env.ORCA_PLUGIN_TEST_ROOT) {
+    setImmediate(() => process.exit(process.exitCode ?? 0))
+  }
+}
+
+
+function wsFactory(url: string): WebSocketLike {
+  return new WebSocket(url) as unknown as WebSocketLike
+}
+
+function onceMessage(
+  ws: InstanceType<typeof WebSocket>,
+  timeoutMs = 4000
+): Promise<{ data: Buffer; isBinary: boolean }> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('message timeout')), timeoutMs)
+    ws.once('message', (data: Buffer | ArrayBuffer, isBinary: boolean) => {
+      clearTimeout(t)
+      resolve({ data: Buffer.isBuffer(data) ? data : Buffer.from(data), isBinary })
+    })
+    ws.once('error', (err: Error) => {
+      clearTimeout(t)
+      reject(err)
+    })
+  })
+}
+
+function onceOpen(ws: InstanceType<typeof WebSocket>, timeoutMs = 4000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (ws.readyState === WebSocket.OPEN) return resolve()
+    const t = setTimeout(() => reject(new Error('open timeout')), timeoutMs)
+    ws.once('open', () => {
+      clearTimeout(t)
+      resolve()
+    })
+    ws.once('error', (err: Error) => {
+      clearTimeout(t)
+      reject(err)
+    })
+  })
+}
+
+function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 5000,
+  label = 'condition'
+): Promise<void> {
+  const start = Date.now()
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      if (predicate()) return resolve()
+      if (Date.now() - start > timeoutMs) return reject(new Error(`timeout waiting for ${label}`))
+      setTimeout(tick, 15)
+    }
+    tick()
+  })
+}
+
+async function startLocalOrcaMock(): Promise<{
+  port: number
+  close: () => Promise<void>
+  sockets: Set<InstanceType<typeof WebSocket>>
+}> {
+  const sockets = new Set<InstanceType<typeof WebSocket>>()
+  const server = http.createServer((_req: http.IncomingMessage, res: http.ServerResponse) => {
+    res.writeHead(404)
+    res.end()
+  })
+  const wss = new WebSocketServer({ server, path: '/' })
+  wss.on('connection', (ws: InstanceType<typeof WebSocket>) => {
+    sockets.add(ws)
+    ws.on('message', (data: Buffer | ArrayBuffer, isBinary: boolean) => {
+      if (isBinary) ws.send(data, { binary: true })
+      else ws.send(Buffer.isBuffer(data) ? data.toString() : Buffer.from(data).toString())
+    })
+    ws.on('close', () => sockets.delete(ws))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') throw new Error('no address')
+  return {
+    port: addr.port,
+    sockets,
+    close: async () => {
+      for (const s of [...sockets]) {
+        try {
+          s.terminate()
+        } catch {
+          /* ignore */
+        }
+      }
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+      await new Promise<void>((resolve) => {
+        wss.close(() => server.close(() => resolve()))
+        setTimeout(resolve, 300).unref?.()
+      })
+    }
+  }
+}
+
+test('pairing v:2 rewrite preserves other fields; redactSecrets works', () => {
+  const payload = {
+    v: 2 as const,
+    endpoint: 'wss://old.example.com/pair',
+    deviceToken: 'device-secret-token-value',
+    publicKeyB64: 'pubkey+/=data',
+    extra: { keep: true },
+    nonce: 'abc'
+  }
+  const pairing = `orca://pair?code=${encodeBase64Url(JSON.stringify(payload))}`
+  const rewritten = rewritePairingEndpoint(pairing, 'orca.example.com:8443', 'desk-9')
+  assert.equal(rewritten.ok, true)
+  if (!rewritten.ok) return
+  assert.equal(rewritten.endpoint, 'wss://orca.example.com:8443/s/desk-9')
+  assert.equal(rewritten.payload.deviceToken, 'device-secret-token-value')
+  assert.equal(rewritten.payload.publicKeyB64, 'pubkey+/=data')
+  assert.deepEqual(rewritten.payload.extra, { keep: true })
+  assert.equal(rewritten.payload.nonce, 'abc')
+  assert.equal('version' in rewritten.payload, false)
+
+  const leaked = `tok=${TOKEN} "deviceToken":"device-secret-token-value" ${pairing}`
+  const redacted = redactSecrets(leaked, [TOKEN])
+  assert.equal(redacted.includes(TOKEN), false)
+  assert.equal(redacted.includes('device-secret-token-value'), false)
+  assert.match(redacted, /orca:\/\/pair\?code=\[REDACTED\]/)
+})
+
+test('worker getState / saveConfig / setToken never returns the token', async () => {
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const state0 = await worker.request('orcaTunnel.getState')
+    assert.equal(state0.hasToken, false)
+    assert.equal('token' in state0, false)
+
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    const state1 = await worker.request('orcaTunnel.getState')
+    assert.equal(state1.hasToken, true)
+    assert.equal(JSON.stringify(state1).includes(TOKEN), false)
+    assert.equal(host.data().secrets['orcaTunnel.token'], TOKEN)
+
+    const saved = await worker.request('orcaTunnel.saveConfig', {
+      relayHost: '127.0.0.1:9',
+      serverId: 'unit-1',
+      autoConnect: false
+    })
+    assert.equal(saved.config.serverId, 'unit-1')
+    assert.equal(saved.hasToken, true)
+
+    const cmd = await worker.command('orca-tunnel.disconnect')
+    assert.equal(cmd, 'Disconnected')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('orca-plugin.json status bar opens the status panel (not connect)', () => {
+  const manifestPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json')
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    contributes: {
+      statusBarItems: Array<{ command?: string; tooltip?: string }>
+      commands: Array<{ id: string }>
+    }
+  }
+  assert.equal(manifest.contributes.statusBarItems[0]?.command, 'orca-tunnel.openPanel')
+  assert.notEqual(manifest.contributes.statusBarItems[0]?.command, 'orca-tunnel.connect')
+  assert.match(
+    String(manifest.contributes.statusBarItems[0]?.tooltip ?? ''),
+    /Click to open status panel/i
+  )
+  const ids = manifest.contributes.commands.map((c) => c.id)
+  assert.ok(ids.includes('orca-tunnel.openPanel'))
+  assert.ok(ids.includes('orca-tunnel.connect'))
+  assert.ok(ids.includes('orca-tunnel.disconnect'))
+  assert.ok(ids.includes('orca-tunnel.reconnect'))
+})
+
+test('orca-tunnel.openPanel resolves pluginKey via plugin list and opens the panel', async () => {
+  const calls: string[][] = []
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      calls.push([...args])
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              plugins: [
+                { pluginKey: 'other.thing', status: 'running' },
+                { pluginKey: 'acme.orca-tunnel', status: 'running' },
+                { pluginKey: 'local.orca-tunnel', status: 'idle' }
+              ]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'plugin' && args[1] === 'open') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { pluginKey: 'acme.orca-tunnel', kind: 'panel', panelId: 'orca-tunnel' }
+          }),
+          stderr: ''
+        }
+      }
+      throw new Error(`unexpected argv: ${args.join(' ')}`)
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: 'relay.example.com',
+      serverId: 'desk-1',
+      autoConnect: false
+    })
+    const out = await worker.command('orca-tunnel.openPanel')
+    assert.equal(typeof out, 'string')
+    assert.equal(String(out).includes(TOKEN), false)
+    assert.deepEqual(calls[0], ['plugin', 'list', '--json'])
+    assert.deepEqual(calls[1], [
+      'plugin',
+      'open',
+      'acme.orca-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('orca-tunnel.openPanel no_workspace returns status summary without throwing or leaking token', async () => {
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { plugins: [{ pluginKey: 'acme.orca-tunnel', status: 'running' }] }
+          }),
+          stderr: ''
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: false,
+          error: {
+            code: 'no_workspace',
+            message: `No workspace (token=${TOKEN})`
+          }
+        }),
+        stderr: ''
+      }
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    storage: {
+      'orcaTunnel.config': {
+        relayHost: 'relay.example.com',
+        serverId: 'desk-1',
+        localOrcaPort: 6768,
+        localOrcaPath: '/',
+        autoConnect: false,
+        heartbeatIntervalMs: 20_000
+      }
+    },
+    secrets: { 'orcaTunnel.token': TOKEN }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const out = await worker.command('orca-tunnel.openPanel')
+    assert.equal(typeof out, 'string')
+    assert.match(String(out), /Orca Tunnel:/)
+    assert.match(String(out), /Switch to a workspace/i)
+    assert.equal(String(out).includes(TOKEN), false)
+    const notifications = host.callsOf('notifications.show')
+    assert.ok(notifications.length >= 1)
+    const body = JSON.stringify(notifications)
+    assert.equal(body.includes(TOKEN), false)
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('orca-tunnel.openPanel does not permanently cache local.orca-tunnel after transient plugin list failure', async () => {
+  const calls: string[][] = []
+  let listAttempts = 0
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      calls.push([...args])
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        listAttempts++
+        if (listAttempts === 1) {
+          throw new Error('plugin list temporarily unavailable')
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              plugins: [{ pluginKey: 'acme.orca-tunnel', status: 'running' }]
+            }
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'plugin' && args[1] === 'open') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { pluginKey: args[2], kind: 'panel', panelId: 'orca-tunnel' }
+          }),
+          stderr: ''
+        }
+      }
+      throw new Error(`unexpected argv: ${args.join(' ')}`)
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const first = await worker.command('orca-tunnel.openPanel')
+    assert.equal(typeof first, 'string')
+    assert.deepEqual(calls[0], ['plugin', 'list', '--json'])
+    assert.deepEqual(calls[1], [
+      'plugin',
+      'open',
+      'local.orca-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+
+    const second = await worker.command('orca-tunnel.openPanel')
+    assert.equal(typeof second, 'string')
+    assert.deepEqual(calls[2], ['plugin', 'list', '--json'])
+    assert.deepEqual(calls[3], [
+      'plugin',
+      'open',
+      'acme.orca-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('orca-tunnel.openPanel recoverable non-no_workspace errors return redacted status summary', async () => {
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { plugins: [{ pluginKey: 'acme.orca-tunnel', status: 'running' }] }
+          }),
+          stderr: ''
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: false,
+          error: {
+            code: 'desktop_only',
+            message: `Desktop app required (token=${TOKEN} orca://pair?code=abcSECRETPAIRINGCODE99)`
+          }
+        }),
+        stderr: ''
+      }
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    storage: {
+      'orcaTunnel.config': {
+        relayHost: 'relay.example.com',
+        serverId: 'desk-1',
+        localOrcaPort: 6768,
+        localOrcaPath: '/',
+        autoConnect: false,
+        heartbeatIntervalMs: 20_000
+      }
+    },
+    secrets: { 'orcaTunnel.token': TOKEN }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const out = await worker.command('orca-tunnel.openPanel')
+    assert.equal(typeof out, 'string')
+    assert.match(String(out), /Orca Tunnel:/)
+    assert.match(String(out), /Desktop app required|desktop_only/i)
+    assert.equal(String(out).includes(TOKEN), false)
+    assert.equal(String(out).includes('abcSECRETPAIRINGCODE99'), false)
+    const notifications = host.callsOf('notifications.show')
+    assert.ok(notifications.length >= 1)
+    assert.equal(JSON.stringify(notifications).includes(TOKEN), false)
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('encode/decode envelope round-trip', () => {
+  const payload = new Uint8Array([1, 2, 3])
+  const bytes = encodeEnvelope(
+    { v: WIRE_VERSION, type: 'data', connectionId: 'c1', opcode: 'binary' },
+    payload
+  )
+  const decoded = decodeEnvelope(bytes)
+  assert.equal(decoded.header.type, 'data')
+  assert.deepEqual(Array.from(decoded.payload), [1, 2, 3])
+  assert.equal(CLOSE.UNAUTHORIZED, 4001)
+})
+
+test('E2E: relay ↔ BridgeClient ↔ local Orca ↔ remote client (text/binary/close)', async () => {
+  const local = await startLocalOrcaMock()
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const bridgeHost = `${addr.host}:${addr.port}`
+
+  let lastStatus = 'stopped'
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: local.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    webSocketFactory: wsFactory,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 40,
+    backoffMaxMs: 120,
+    onStateChange: (s) => {
+      lastStatus = s.status
+    }
+  })
+
+  const tracked: InstanceType<typeof WebSocket>[] = []
+  try {
+    await client.connect()
+    await waitFor(() => lastStatus === 'connected', 5000, 'connected')
+
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    tracked.push(remote)
+    await onceOpen(remote)
+    await waitFor(() => local.sockets.size >= 1, 3000, 'local session')
+
+    remote.send('ping-text')
+    const echoText = await onceMessage(remote)
+    assert.equal(echoText.data.toString('utf8'), 'ping-text')
+
+    const bin = Buffer.from([9, 8, 7, 6])
+    remote.send(bin, { binary: true })
+    const echoBin = await onceMessage(remote)
+    assert.equal(echoBin.isBinary, true)
+    assert.deepEqual(Buffer.from(echoBin.data), bin)
+
+    const closed = new Promise<{ code: number }>((resolve) => {
+      remote.once('close', (code: number) => resolve({ code }))
+    })
+    remote.close(1000, 'bye')
+    assert.equal((await closed).code, 1000)
+
+    await client.disconnect()
+    assert.equal(client.getState().status, 'stopped')
+  } finally {
+    for (const s of tracked) {
+      try {
+        s.terminate()
+      } catch {
+        /* ignore */
+      }
+    }
+    await client.dispose()
+    await relay.close()
+    await local.close()
+  }
+})
+
+test('E2E: live relay drop -> reconnecting -> recovery -> connected', async () => {
+  const local = await startLocalOrcaMock()
+  let relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const fixedPort = addr.port
+  const bridgeHost = `${addr.host}:${fixedPort}`
+
+  let lastStatus = 'stopped'
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: local.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    webSocketFactory: wsFactory,
+    authTimeoutMs: 2000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 100,
+    onStateChange: (s) => {
+      lastStatus = s.status
+    }
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => lastStatus === 'connected', 5000, 'initial connected')
+
+    await relay.close()
+    await waitFor(() => lastStatus === 'reconnecting', 5000, 'reconnecting')
+    assert.equal(client.getState().connectedAt, null)
+
+    relay = createRelayServer({
+      bind: '127.0.0.1',
+      port: fixedPort,
+      token: TOKEN,
+      authTimeoutMs: 2000,
+      heartbeatMs: 60_000,
+      log: () => {}
+    })
+    await relay.listen()
+    await waitFor(() => lastStatus === 'connected', 8000, 'recovered connected')
+    await client.disconnect()
+  } finally {
+    await client.dispose()
+    try {
+      await relay.close()
+    } catch {
+      /* ignore */
+    }
+    await local.close()
+  }
+})
+
+test('reconnect+disconnect leaves zero open sockets; dispose under 500ms', async () => {
+  const local = await startLocalOrcaMock()
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const bridgeHost = `${addr.host}:${addr.port}`
+
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: local.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    webSocketFactory: wsFactory,
+    authTimeoutMs: 1500,
+    backoffBaseMs: 20,
+    backoffMaxMs: 80
+  })
+
+  const withTimeout = <T,>(p: Promise<T>, ms: number, label: string): Promise<T> =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`${label} timed out`)), ms)
+      p.then(
+        (v) => {
+          clearTimeout(t)
+          resolve(v)
+        },
+        (e) => {
+          clearTimeout(t)
+          reject(e)
+        }
+      )
+    })
+
+  try {
+    // Sequential lifecycle stress (still proves generation fencing) — concurrent
+    // connect+disconnect can leave the `ws` package half-open under orca's hooks.
+    await withTimeout(client.connect(), 4000, 'connect')
+    await waitFor(() => client.getState().status === 'connected', 4000, 'connected')
+    await withTimeout(client.disconnect(), 2000, 'disconnect')
+    assert.equal(client.getState().status, 'stopped')
+    assert.equal(client.getState().activeSessions, 0)
+
+    await withTimeout(client.connect(), 4000, 'connect2')
+    await waitFor(() => client.getState().status === 'connected', 4000, 'connected2')
+    await withTimeout(client.reconnect(), 4000, 'reconnect')
+    await waitFor(() => client.getState().status === 'connected', 4000, 'reconnected')
+    await withTimeout(client.disconnect(), 2000, 'disconnect2')
+    assert.equal(client.getState().status, 'stopped')
+
+    // Overlapping reconnect then immediate disconnect via generation bump
+    const reconnectP = client.reconnect()
+    await new Promise((r) => setTimeout(r, 5))
+    const disconnectP = client.disconnect()
+    await Promise.allSettled([
+      withTimeout(reconnectP, 3000, 'race-reconnect'),
+      withTimeout(disconnectP, 3000, 'race-disconnect')
+    ])
+    assert.equal(client.getState().status, 'stopped')
+    assert.equal(client.getState().activeSessions, 0)
+
+    const t0 = Date.now()
+    await withTimeout(client.dispose(), 500, 'dispose')
+    assert.ok(Date.now() - t0 < 500, 'dispose should finish under 500ms')
+  } finally {
+    await client.dispose().catch(() => {})
+    await relay.close()
+    await local.close()
+  }
+})
+
+test('F2: loopback detection rejects deceptive 127. hosts; allows [::1]:port', () => {
+  assert.equal(isLoopbackHostname('127.attacker.example'), false)
+  assert.equal(isLoopbackHostname('127.0.0.1.evil.com'), false)
+  assert.equal(isLoopbackHostname('127.0.0.1'), true)
+  assert.equal(isLoopbackHostname('localhost'), true)
+  assert.equal(isLoopbackHostname('::1'), true)
+  // WHATWG URL.hostname is bracketed for IPv6
+  assert.equal(isLoopbackHostname('[::1]'), true)
+  assert.equal(isLoopbackHostname(new URL('ws://[::1]:8787/_bridge').hostname), true)
+
+  assert.equal(parseRelayAuthority('127.attacker.example').ok, true)
+  assert.equal(isLoopbackHostname((parseRelayAuthority('127.attacker.example') as { hostname: string }).hostname), false)
+
+  const v6 = parseRelayAuthority('[::1]:8787')
+  assert.equal(v6.ok, true)
+  if (v6.ok) {
+    assert.equal(v6.hostname, '::1')
+    assert.equal(v6.port, 8787)
+    assert.equal(isLoopbackHostname(v6.hostname), true)
+  }
+
+  // With allowInsecureLoopback, deceptive DNS must still use wss:// — never plaintext ws://
+  const deceptive = bridgeUrlFor({
+    relayHost: '127.attacker.example',
+    serverId: 'x',
+    localOrcaPort: 6768,
+    localOrcaPath: '/',
+    autoConnect: false,
+    heartbeatIntervalMs: 20_000,
+    allowInsecureLoopback: true
+  })
+  assert.equal(deceptive.startsWith('wss://'), true)
+  assert.equal(deceptive.startsWith('ws://'), false)
+
+  const realLoop = bridgeUrlFor({
+    relayHost: '127.0.0.1:8787',
+    serverId: 'x',
+    localOrcaPort: 6768,
+    localOrcaPath: '/',
+    autoConnect: false,
+    heartbeatIntervalMs: 20_000,
+    allowInsecureLoopback: true
+  })
+  assert.equal(realLoop, 'ws://127.0.0.1:8787/_bridge')
+
+  const v6Url = bridgeUrlFor({
+    relayHost: '[::1]:8787',
+    serverId: 'x',
+    localOrcaPort: 6768,
+    localOrcaPath: '/',
+    autoConnect: false,
+    heartbeatIntervalMs: 20_000,
+    allowInsecureLoopback: true
+  })
+  assert.equal(v6Url, 'ws://[::1]:8787/_bridge')
+})
+
+test('R4: reject numeric-invalid IPv4 authorities in config and pairing', () => {
+  for (const value of ['999.0.0.1', '999.0.0.1:8787', '256.1.1.1', '256.1.1.1:1']) {
+    assert.equal(parseRelayAuthority(value).ok, false, `authority ${value}`)
+    assert.equal(normalizeRelayHostInput(value).ok, false, `pairing ${value}`)
+    assert.equal(normalizeConfig({ relayHost: value }).relayHost, '', `config ${value}`)
+  }
+  assert.equal(parseRelayAuthority('127.0.0.1').ok, true)
+  assert.equal(normalizeRelayHostInput('127.0.0.1').ok, true)
+  assert.equal(normalizeConfig({ relayHost: '127.0.0.1' }).relayHost, '127.0.0.1')
+  assert.equal(parseRelayAuthority('127.0.0.1:8787').ok, true)
+  assert.equal(normalizeRelayHostInput('[::1]:8787').ok, true)
+})
+
+test('R3: relay offer mirrors Orca v2 inviteExpiresAt + canonical 32-byte key', () => {
+  const nowMs = 1_700_000_000_000
+  const pk = Buffer.alloc(32).toString('base64')
+  const relayBase = {
+    v: 1 as const,
+    directorUrl: 'https://director.example',
+    cellUrl: 'https://cell.example',
+    assignmentEpoch: 0,
+    relayHostId: 'x'.repeat(16),
+    inviteToken: 'y'.repeat(43),
+    e2eeFraming: 2 as const,
+    inviteExpiresAt: nowMs + 60_000
+  }
+  const base = {
+    v: 2 as const,
+    endpoint: 'ws://localhost:6768',
+    deviceToken: 'device-token',
+    publicKeyB64: pk,
+    scope: 'mobile' as const,
+    unknown: { nested: ['keep', 42] }
+  }
+
+  const validRelay = parsePairingPayload(
+    encodeBase64Url(JSON.stringify({ ...base, relay: relayBase })),
+    nowMs
+  )
+  assert.equal(validRelay.ok, true)
+  if (validRelay.ok) {
+    assert.deepEqual(validRelay.payload.unknown, { nested: ['keep', 42] })
+    assert.equal('version' in validRelay.payload, false)
+  }
+
+  const missingExpiry = parsePairingPayload(
+    encodeBase64Url(
+      JSON.stringify({
+        ...base,
+        relay: { ...relayBase, inviteExpiresAt: undefined }
+      })
+    ),
+    nowMs
+  )
+  assert.equal(missingExpiry.ok, false)
+
+  const expired = parsePairingPayload(
+    encodeBase64Url(JSON.stringify({ ...base, relay: { ...relayBase, inviteExpiresAt: 1 } })),
+    nowMs
+  )
+  assert.equal(expired.ok, false)
+
+  const tooFar = parsePairingPayload(
+    encodeBase64Url(
+      JSON.stringify({ ...base, relay: { ...relayBase, inviteExpiresAt: nowMs + 3_600_000 } })
+    ),
+    nowMs
+  )
+  assert.equal(tooFar.ok, false)
+
+  const shortKey = parsePairingPayload(
+    encodeBase64Url(JSON.stringify({ ...base, publicKeyB64: 'pk', relay: relayBase })),
+    nowMs
+  )
+  assert.equal(shortKey.ok, false)
+})
+
+test('F3: Desktop/Mobile pairing argv matches Orca 1.4.295', () => {
+  assert.deepEqual(orcaPairArgs('desktop'), ['pair', '--json'])
+  assert.deepEqual(orcaPairArgs('mobile'), ['pair', '--mobile', '--json'])
+})
+
+test('F7/F8/F9/F10: pairing schema, host parser, truncate, short secrets', () => {
+  assert.equal(normalizeRelayHostInput('bad host').ok, false)
+  assert.equal(normalizeRelayHostInput('relay.example:99999').ok, false)
+  assert.equal(normalizeRelayHostInput('relay.example:0').ok, false)
+  assert.equal(normalizeRelayHostInput('orca.example.com:8443').ok, true)
+
+  const badScope = parsePairingPayload(
+    `orca://pair?code=${encodeBase64Url(
+      JSON.stringify({
+        v: 2,
+        endpoint: 'wss://x/s/y',
+        deviceToken: 'tok',
+        publicKeyB64: 'pk',
+        scope: 'invalid'
+      })
+    )}`
+  )
+  assert.equal(badScope.ok, false)
+
+  const oversized = parsePairingPayload(
+    `orca://pair?code=${encodeBase64Url(
+      JSON.stringify({
+        v: 2,
+        endpoint: 'wss://x/s/y',
+        deviceToken: 'x'.repeat(64 * 1024 + 1),
+        publicKeyB64: 'pk'
+      })
+    )}`
+  )
+  assert.equal(oversized.ok, false)
+
+  const badRelay = parsePairingPayload(
+    `orca://pair?code=${encodeBase64Url(
+      JSON.stringify({
+        v: 2,
+        endpoint: 'wss://x/s/y',
+        deviceToken: 'tok',
+        publicKeyB64: 'pk',
+        relay: { v: 9 }
+      })
+    )}`
+  )
+  assert.equal(badRelay.ok, false)
+
+  const good = parsePairingPayload(
+    `orca://pair?code=${encodeBase64Url(
+      JSON.stringify({
+        v: 2,
+        endpoint: 'wss://x/s/y',
+        deviceToken: 'tok',
+        publicKeyB64: 'pk',
+        scope: 'runtime',
+        keepMe: true
+      })
+    )}`
+  )
+  assert.equal(good.ok, true)
+  if (good.ok) {
+    assert.equal(good.payload.keepMe, true)
+    assert.equal('version' in good.payload, false)
+  }
+
+  const truncated = truncateCloseReason('a'.repeat(120) + '😀')
+  assert.equal(truncated, 'a'.repeat(120))
+  for (let i = 0; i < truncated.length; i++) {
+    const c = truncated.charCodeAt(i)
+    assert.ok(c < 0xd800 || c > 0xdfff, 'no lone surrogates')
+  }
+  assert.ok(new TextEncoder().encode(truncated).length <= 123)
+
+  const short = redactSecrets('token=a token=ab token=abc', ['a', 'ab', 'abc'])
+  assert.equal(short.includes('token=a'), false)
+  assert.equal(short.includes('token=ab'), false)
+  assert.equal(short.includes('token=abc'), false)
+
+  const meta = '.*+?^${}()|[]\\'
+  assert.equal(redactSecrets(`x${meta}y`, [meta]), 'x[REDACTED]y')
+  assert.equal(redactSecrets('len16:' + 'Z'.repeat(16), ['Z'.repeat(16)]).includes('Z'), false)
+  assert.equal(redactSecrets('len256:' + 'Q'.repeat(256), ['Q'.repeat(256)]).includes('Q'), false)
+})
+
+test('R2: BridgeClient.connect accepts ws://[::1]:port/_bridge with allowInsecureLoopback', async () => {
+  const local = await startLocalOrcaMock()
+  const relay = createRelayServer({
+    bind: '::1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const bridgeHost = `[::1]:${addr.port}`
+
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: local.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80
+  })
+
+  try {
+    assert.equal(bridgeUrlFor(client.getState().config), `ws://${bridgeHost}/_bridge`)
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'ipv6 connected')
+    assert.equal(client.getState().status, 'connected')
+    assert.equal(client.getState().lastError, null)
+  } finally {
+    await client.dispose().catch(() => {})
+    await relay.close()
+    await local.close()
+  }
+})
+
+async function startSilentUpgradeLocal(): Promise<{
+  port: number
+  tcpCount: () => number
+  close: () => Promise<void>
+}> {
+  let tcpCount = 0
+  const held: { destroy(): void }[] = []
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404)
+    res.end()
+  })
+  server.on('connection', (sock) => {
+    tcpCount++
+    sock.on('close', () => {
+      tcpCount--
+    })
+  })
+  // Accept TCP / HTTP upgrade request but never complete the handshake.
+  server.on('upgrade', (_req, socket) => {
+    socket.on('error', () => {
+      /* RST from abortable dial */
+    })
+    held.push(socket)
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') throw new Error('no addr')
+  return {
+    port: addr.port,
+    tcpCount: () => tcpCount,
+    close: async () => {
+      for (const s of held) {
+        try {
+          s.destroy()
+        } catch {
+          /* ignore */
+        }
+      }
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  }
+}
+
+function installNativeWsProbe(): {
+  sockets: InstanceType<typeof globalThis.WebSocket>[]
+  restore: () => void
+} {
+  const sockets: InstanceType<typeof globalThis.WebSocket>[] = []
+  const Orig = globalThis.WebSocket
+  const Wrapped = function (
+    this: unknown,
+    url: string | URL,
+    protocols?: string | string[]
+  ): InstanceType<typeof Orig> {
+    const ws = protocols === undefined ? new Orig(url) : new Orig(url, protocols)
+    sockets.push(ws)
+    return ws
+  } as unknown as typeof Orig
+  Wrapped.prototype = Orig.prototype
+  Object.assign(Wrapped, {
+    CONNECTING: Orig.CONNECTING,
+    OPEN: Orig.OPEN,
+    CLOSING: Orig.CLOSING,
+    CLOSED: Orig.CLOSED
+  })
+  globalThis.WebSocket = Wrapped
+  return {
+    sockets,
+    restore: () => {
+      globalThis.WebSocket = Orig
+    }
+  }
+}
+
+function installTimerProbe(): {
+  pending: () => number
+  pendingMs: () => number[]
+  restore: () => void
+} {
+  const pending = new Map<ReturnType<typeof setTimeout>, number>()
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  globalThis.setTimeout = ((fn: any, ms?: number, ...args: unknown[]) => {
+    const id = realSetTimeout(() => {
+      pending.delete(id)
+      if (typeof fn === 'function') fn(...args)
+    }, ms)
+    pending.set(id, typeof ms === 'number' ? ms : 0)
+    return id
+  }) as typeof setTimeout
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    if (id !== undefined) pending.delete(id)
+    return realClearTimeout(id as never)
+  }) as typeof clearTimeout
+  return {
+    pending: () => pending.size,
+    pendingMs: () => [...pending.values()],
+    restore: () => {
+      globalThis.setTimeout = realSetTimeout
+      globalThis.clearTimeout = realClearTimeout
+      for (const id of pending.keys()) realClearTimeout(id)
+      pending.clear()
+    }
+  }
+}
+
+async function onceRemoteClose(
+  ws: InstanceType<typeof WebSocket>,
+  timeoutMs = 4000
+): Promise<{ code: number; reason: string }> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('close timeout')), timeoutMs)
+    ws.once('close', (code: number, reason: Buffer) => {
+      clearTimeout(t)
+      resolve({ code, reason: reason?.toString?.() ?? String(reason) })
+    })
+  })
+}
+
+test('B1/B2: ECONNREFUSED upstream closes remote 1013, sessions 0, WS CLOSED, 0 timers', async () => {
+  const probe = installNativeWsProbe()
+  const timers = installTimerProbe()
+  // Bind then close so the port is guaranteed refused.
+  const holder = http.createServer()
+  await new Promise<void>((r) => holder.listen(0, '127.0.0.1', () => r()))
+  const addr = holder.address()
+  if (!addr || typeof addr === 'string') throw new Error('no addr')
+  const refusedPort = addr.port
+  await new Promise<void>((r) => holder.close(() => r()))
+
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const raddr = await relay.listen()
+  const bridgeHost = `${raddr.host}:${raddr.port}`
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: refusedPort,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80,
+    localConnectTimeoutMs: 2000
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'refused connected')
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    const closed = onceRemoteClose(remote)
+    await onceOpen(remote)
+    const ev = await closed
+    assert.equal(ev.code, 1013)
+    assert.equal(client.getState().activeSessions, 0)
+    const localNative = probe.sockets.filter(
+      (ws) => ws.url.startsWith('ws://127.0.0.1:') && !ws.url.includes('/_bridge')
+    )
+    await waitFor(() => client.getState().activeSessions === 0, 1000, 'refused sessions cleared')
+    // Node 26 native reaches CLOSED; Node 22.23.5 undici can remain CONNECTING after failed handshake.
+    if (!process.version.startsWith('v22.')) {
+      await waitFor(() => localNative.every((ws) => ws.readyState === 3), 1000, 'refused WS CLOSED')
+    }
+    await client.dispose()
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(timers.pending(), 0)
+    remote.terminate()
+  } finally {
+    timers.restore()
+    probe.restore()
+    await client.dispose().catch(() => {})
+    await relay.close()
+  }
+})
+
+test('C2: relay drop then dispose leaves zero close-grace timers', async () => {
+  const timers = installTimerProbe()
+  const local = await startLocalOrcaMock()
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const bridgeHost = `${addr.host}:${addr.port}`
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: local.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'c2 connected')
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    await onceOpen(remote)
+    await waitFor(() => local.sockets.size >= 1, 3000, 'c2 local open')
+    assert.ok(client.getState().activeSessions >= 1)
+
+    // Drop the relay while the local session is established → close-grace may arm.
+    await relay.close()
+    await waitFor(() => client.getState().activeSessions === 0, 3000, 'c2 sessions cleared')
+
+    await client.dispose()
+    await new Promise((r) => setTimeout(r, 40))
+    // Ignore undici/runtime internal timers; assert no BridgeClient close-grace (200ms).
+    assert.equal(
+      timers.pendingMs().filter((ms) => ms === 200).length,
+      0,
+      `no 200ms closeGraceTimer after dispose; saw ${timers.pendingMs().join(',')}`
+    )
+    remote.terminate()
+  } finally {
+    timers.restore()
+    await client.dispose().catch(() => {})
+    await relay.close().catch(() => {})
+    await local.close()
+  }
+})
+
+function countTcpSocketWraps(): number {
+  const info =
+    typeof process.getActiveResourcesInfo === 'function' ? process.getActiveResourcesInfo() : []
+  return info.filter((name) => name === 'TCPSocketWrap').length
+}
+
+test('D1: killSocket uses destroy on ended/half-closed sockets; 403 leaves no TCPSocketWrap', async () => {
+  // Micro: ended socket must not take resetAndDestroy (Node 22 EINVAL path).
+  const echo = net.createServer((sock) => {
+    sock.end('bye')
+  })
+  await new Promise<void>((r) => echo.listen(0, '127.0.0.1', () => r()))
+  const eaddr = echo.address()
+  if (!eaddr || typeof eaddr === 'string') throw new Error('no echo addr')
+  const clientSock = net.connect(eaddr.port, '127.0.0.1')
+  clientSock.resume() // drain so readable 'end' fires
+  await new Promise<void>((resolve, reject) => {
+    clientSock.once('error', reject)
+    clientSock.once('end', () => resolve())
+    setTimeout(() => reject(new Error('ended-socket timeout')), 2000).unref?.()
+  })
+  assert.ok(clientSock.readableEnded || clientSock.writableEnded || clientSock.readyState !== 'open')
+  let einval = false
+  clientSock.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EINVAL') einval = true
+  })
+  killSocket(clientSock, true)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(einval, false, 'resetAndDestroy on ended socket must not emit EINVAL')
+  assert.equal(clientSock.destroyed, true)
+  await new Promise<void>((r) => echo.close(() => r()))
+
+  // E2E: HTTP 403 cleanup must not strand TCPSocketWrap handles.
+  const before = countTcpSocketWraps()
+  let tcpCount = 0
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404)
+    res.end()
+  })
+  server.on('connection', (sock) => {
+    tcpCount++
+    sock.on('close', () => {
+      tcpCount--
+    })
+    sock.on('error', () => {})
+  })
+  server.on('upgrade', (_req, socket) => {
+    socket.on('error', () => {})
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const laddr = server.address()
+  if (!laddr || typeof laddr === 'string') throw new Error('no addr')
+
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const raddr = await relay.listen()
+  const bridgeHost = `${raddr.host}:${raddr.port}`
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: laddr.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80,
+    localConnectTimeoutMs: 5000
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'd1 connected')
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    const closed = onceRemoteClose(remote)
+    await onceOpen(remote)
+    const ev = await closed
+    assert.equal(ev.code, 1013)
+    assert.equal(client.getState().activeSessions, 0)
+    await client.dispose()
+    remote.terminate()
+    await relay.close()
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+    await new Promise<void>((r) => server.close(() => r()))
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(tcpCount, 0)
+    const after = countTcpSocketWraps()
+    // D1 control: ended-socket destroy leaves no stranded TCPSocketWrap after cleanup.
+    assert.equal(
+      after,
+      0,
+      `TCPSocketWrap leaked after 403 cleanup: before=${before} after=${after}`
+    )
+  } finally {
+    await client.dispose().catch(() => {})
+    await relay.close().catch(() => {})
+  }
+})
+
+test('B1/B2: HTTP 403 upgrade rejection closes remote 1013 and clears timers', async () => {
+  const probe = installNativeWsProbe()
+  const timers = installTimerProbe()
+  let tcpCount = 0
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404)
+    res.end()
+  })
+  server.on('connection', (sock) => {
+    tcpCount++
+    sock.on('close', () => {
+      tcpCount--
+    })
+    sock.on('error', () => {})
+  })
+  server.on('upgrade', (_req, socket) => {
+    socket.on('error', () => {})
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const laddr = server.address()
+  if (!laddr || typeof laddr === 'string') throw new Error('no addr')
+
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const raddr = await relay.listen()
+  const bridgeHost = `${raddr.host}:${raddr.port}`
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: laddr.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80,
+    localConnectTimeoutMs: 5000
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, '403 connected')
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    const closed = onceRemoteClose(remote)
+    await onceOpen(remote)
+    const ev = await closed
+    assert.equal(ev.code, 1013)
+    assert.equal(client.getState().activeSessions, 0)
+    const localNative = probe.sockets.filter(
+      (ws) => ws.url.startsWith('ws://127.0.0.1:') && !ws.url.includes('/_bridge')
+    )
+    await waitFor(() => client.getState().activeSessions === 0, 1000, '403 sessions cleared')
+    if (!process.version.startsWith('v22.')) {
+      await waitFor(() => localNative.every((ws) => ws.readyState === 3), 1000, '403 WS CLOSED')
+    }
+    await client.dispose()
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(tcpCount, 0)
+    assert.equal(timers.pending(), 0)
+    remote.terminate()
+  } finally {
+    timers.restore()
+    probe.restore()
+    await client.dispose().catch(() => {})
+    await relay.close()
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+    await new Promise<void>((r) => server.close(() => r()))
+  }
+})
+
+test('B1/B2: silent localConnectTimeoutMs closes remote 1013, TCP 0, WS CLOSED, 0 timers', async () => {
+  const probe = installNativeWsProbe()
+  const timers = installTimerProbe()
+  const local = await startSilentUpgradeLocal()
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const bridgeHost = `${addr.host}:${addr.port}`
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: local.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80,
+    localConnectTimeoutMs: 50
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'timeout connected')
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    const closed = onceRemoteClose(remote)
+    await onceOpen(remote)
+    const ev = await closed
+    assert.equal(ev.code, 1013)
+    assert.equal(client.getState().activeSessions, 0)
+    const localNative = probe.sockets.filter(
+      (ws) => ws.url.startsWith('ws://127.0.0.1:') && !ws.url.includes('/_bridge')
+    )
+    await waitFor(() => local.tcpCount() === 0 && client.getState().activeSessions === 0, 1000, 'timeout TCP/sessions zero')
+    if (!process.version.startsWith('v22.')) {
+      await waitFor(() => localNative.every((ws) => ws.readyState === 3), 1000, 'timeout WS CLOSED')
+    }
+    await client.dispose()
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(timers.pending(), 0)
+    remote.terminate()
+  } finally {
+    timers.restore()
+    probe.restore()
+    await client.dispose().catch(() => {})
+    await relay.close()
+    await local.close()
+  }
+})
+
+test('A1: dispose while silent local upgrade aborts TCP and closes native WS', async () => {
+  const probe = installNativeWsProbe()
+  const timers = installTimerProbe()
+  const local = await startSilentUpgradeLocal()
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const bridgeHost = `${addr.host}:${addr.port}`
+
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: local.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80,
+    localConnectTimeoutMs: 30_000
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'a1 connected')
+
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    await onceOpen(remote)
+    await waitFor(() => local.tcpCount() >= 1, 3000, 'silent TCP accepted')
+    assert.ok(client.getState().activeSessions >= 1)
+
+    // Local dial goes through the abortable proxy — URL is ws://127.0.0.1:<proxy>/ not the silent port.
+    const localNative = probe.sockets.filter(
+      (ws) => ws.url.startsWith('ws://127.0.0.1:') && !ws.url.includes('/_bridge')
+    )
+    assert.ok(localNative.length >= 1, 'native local WS created')
+    assert.ok(localNative.some((ws) => ws.readyState === 0), 'local still CONNECTING')
+
+    const t0 = Date.now()
+    await client.dispose()
+    const disposeMs = Date.now() - t0
+    assert.ok(disposeMs < 200, `dispose should resolve promptly, took ${disposeMs}ms`)
+
+    await waitFor(
+      () => local.tcpCount() === 0 && client.getState().activeSessions === 0,
+      500,
+      'silent TCP/sessions cleared after dispose'
+    )
+    assert.equal(local.tcpCount(), 0)
+    assert.equal(client.getState().activeSessions, 0)
+    if (!process.version.startsWith('v22.')) {
+      for (const ws of localNative) {
+        assert.equal(ws.readyState, 3, 'native WS CLOSED')
+      }
+    }
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(timers.pending(), 0)
+    remote.terminate()
+  } finally {
+    timers.restore()
+    probe.restore()
+    await client.dispose().catch(() => {})
+    await relay.close()
+    await local.close()
+  }
+})
+
+test('A1: silent overflow then dispose leaves TCP 0 / WS CLOSED', async () => {
+  const probe = installNativeWsProbe()
+  const timers = installTimerProbe()
+  const local = await startSilentUpgradeLocal()
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const bridgeHost = `${addr.host}:${addr.port}`
+
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: local.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80,
+    maxEarlyFrames: 2,
+    maxEarlyBytes: 1024,
+    localConnectTimeoutMs: 30_000
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'a1b connected')
+
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    await onceOpen(remote)
+    await waitFor(() => local.tcpCount() >= 1, 3000, 'silent TCP')
+
+    const payload = Buffer.from('x')
+    for (let i = 0; i < 6; i++) remote.send(payload)
+    await waitFor(() => client.getState().activeSessions === 0, 2000, 'overflow cleared session')
+
+    const localNative = probe.sockets.filter(
+      (ws) => ws.url.startsWith('ws://127.0.0.1:') && !ws.url.includes('/_bridge')
+    )
+    await client.dispose()
+
+    await waitFor(
+      () => local.tcpCount() === 0 && client.getState().activeSessions === 0,
+      500,
+      'overflow+dispose TCP/sessions zero'
+    )
+    assert.equal(local.tcpCount(), 0)
+    if (!process.version.startsWith('v22.')) {
+      for (const ws of localNative) assert.equal(ws.readyState, 3)
+    }
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(timers.pending(), 0)
+    remote.terminate()
+  } finally {
+    timers.restore()
+    probe.restore()
+    await client.dispose().catch(() => {})
+    await relay.close()
+    await local.close()
+  }
+})
+
+test('R1: delayed local upgrade + early-queue overflow reaches TCP 0 / WS 0 (native factory)', async () => {
+  // Local server that delays the WS upgrade ~400ms (Node 22 CONNECTING cancel repro).
+  let tcpCount = 0
+  const sockets = new Set<InstanceType<typeof WebSocket>>()
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404)
+    res.end()
+  })
+  server.on('connection', (sock) => {
+    tcpCount++
+    sock.on('close', () => {
+      tcpCount--
+    })
+  })
+  const wss = new WebSocketServer({ noServer: true })
+  server.on('upgrade', (req, socket, head) => {
+    setTimeout(() => {
+      try {
+        wss.handleUpgrade(req, socket, head, (ws: InstanceType<typeof WebSocket>) => {
+          sockets.add(ws)
+          ws.on('close', () => sockets.delete(ws))
+          wss.emit('connection', ws, req)
+        })
+      } catch {
+        try {
+          socket.destroy()
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 400)
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const localAddr = server.address()
+  if (!localAddr || typeof localAddr === 'string') throw new Error('no local addr')
+  const localPort = localAddr.port
+
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const bridgeHost = `${addr.host}:${addr.port}`
+
+  // Default native factory — production path (not injected `ws`).
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: localPort,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80,
+    maxEarlyFrames: 2,
+    maxEarlyBytes: 1024
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'r1 connected')
+
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    await onceOpen(remote)
+
+    // Flood early frames before the delayed local upgrade completes → overflow cancel while CONNECTING.
+    const payload = Buffer.from('x')
+    for (let i = 0; i < 6; i++) {
+      remote.send(payload)
+    }
+
+    await waitFor(() => client.getState().activeSessions === 0, 3000, 'session cleared after overflow')
+    // Allow delayed upgrade + close-on-open to finish; Node 22 residual TCP must reach 0.
+    await waitFor(() => tcpCount === 0 && sockets.size === 0, 3000, 'TCP/WS zero after CONNECTING cancel')
+    assert.equal(tcpCount, 0)
+    assert.equal(sockets.size, 0)
+    assert.equal(client.getState().activeSessions, 0)
+
+    remote.terminate()
+    await client.dispose()
+    // dispose clears connecting-cancel timers
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(tcpCount, 0)
+    assert.equal(sockets.size, 0)
+  } finally {
+    await client.dispose().catch(() => {})
+    await relay.close()
+    for (const s of [...sockets]) {
+      try {
+        s.terminate()
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+    await new Promise<void>((r) => wss.close(() => server.close(() => r())))
+  }
+})
+
+test('F1: native WebSocket factory closes local sockets on dispose/disconnect (no 1013 throw leak)', async () => {
+  assert.equal(toNativeClientClose(1013, 'bridge unavailable').code, 1000)
+  assert.equal(toNativeClientClose(1000, 'ok').code, 1000)
+  assert.equal(toNativeClientClose(4001, 'unauth').code, 4001)
+
+  const local = await startLocalOrcaMock()
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+  const bridgeHost = `${addr.host}:${addr.port}`
+
+  // Default native factory (production path) — not the injected `ws` package.
+  const client = new BridgeClient({
+    config: {
+      relayHost: bridgeHost,
+      serverId: SERVER_ID,
+      localOrcaPort: local.port,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 3000,
+    backoffBaseMs: 30,
+    backoffMaxMs: 80
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'native connected')
+
+    const remote = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    await onceOpen(remote)
+    await waitFor(() => local.sockets.size >= 1, 3000, 'local open')
+    remote.send('hi')
+    await onceMessage(remote)
+
+    await client.disconnect()
+    await waitFor(() => local.sockets.size === 0, 2000, 'local sockets after disconnect')
+    assert.equal(local.sockets.size, 0)
+    remote.terminate()
+
+    await client.connect()
+    await waitFor(() => client.getState().status === 'connected', 5000, 'native reconnected')
+    const remote2 = new WebSocket(`ws://${bridgeHost}/s/${SERVER_ID}`)
+    await onceOpen(remote2)
+    await waitFor(() => local.sockets.size >= 1, 3000, 'local open 2')
+
+    // Overflow early buffer to force local close with mapped code
+    const floodId = 'flood-1'
+    // Trigger via relay drop instead: dispose must clear locals
+    await client.dispose()
+    await waitFor(() => local.sockets.size === 0, 2000, 'local sockets after dispose')
+    assert.equal(local.sockets.size, 0)
+    remote2.terminate()
+  } finally {
+    await client.dispose().catch(() => {})
+    await relay.close()
+    await local.close()
+  }
+})
+
+test('F5: cancelled connect/reconnect promises settle; sockets and timers clear', async () => {
+  // Auth-silent relay: accept WS but never reply auth_ok
+  const silent = http.createServer((_req, res) => {
+    res.writeHead(404)
+    res.end()
+  })
+  const silentWss = new WebSocketServer({ server: silent, path: '/_bridge' })
+  silentWss.on('connection', () => {
+    /* swallow */
+  })
+  await new Promise<void>((r) => silent.listen(0, '127.0.0.1', () => r()))
+  const addr = silent.address()
+  if (!addr || typeof addr === 'string') throw new Error('no addr')
+  const host = `${addr.address}:${addr.port}`
+
+  const client = new BridgeClient({
+    config: {
+      relayHost: host,
+      serverId: SERVER_ID,
+      localOrcaPort: 9,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      allowInsecureLoopback: true
+    },
+    token: TOKEN,
+    authTimeoutMs: 30_000,
+    backoffBaseMs: 50,
+    backoffMaxMs: 100
+  })
+
+  try {
+    const connectP = client.connect()
+    await new Promise((r) => setTimeout(r, 30))
+    const disconnectP = client.disconnect()
+    const settled = await Promise.race([
+      Promise.all([connectP, disconnectP]).then(() => 'ok' as const),
+      new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 500))
+    ])
+    assert.equal(settled, 'ok')
+    assert.equal(client.getState().status, 'stopped')
+
+    const reconnectP = client.reconnect()
+    await new Promise((r) => setTimeout(r, 30))
+    const disposeP = client.dispose()
+    const settled2 = await Promise.race([
+      Promise.all([reconnectP, disposeP]).then(() => 'ok' as const),
+      new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 500))
+    ])
+    assert.equal(settled2, 'ok')
+  } finally {
+    await client.dispose().catch(() => {})
+    for (const c of silentWss.clients) {
+      try {
+        c.terminate()
+      } catch {
+        /* ignore */
+      }
+    }
+    await new Promise<void>((r) => silentWss.close(() => silent.close(() => r())))
+  }
+})
+
+test('F11: deactivate during pending storage.get registers nothing', async () => {
+  let release!: (v: unknown) => void
+  const barrier = new Promise<unknown>((r) => {
+    release = r
+  })
+
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    results: {
+      'storage.get': async () => {
+        const value = await barrier
+        return { value }
+      },
+      'secrets.get': async () => ({ value: TOKEN }),
+      'settings.get': async () => ({ settings: {} })
+    }
+  })
+
+  const workerP = mountWorker(main, { host })
+  await new Promise((r) => setTimeout(r, 20))
+  await workerDeactivate()
+  release({
+    relayHost: '127.0.0.1:1',
+    serverId: 'act-fence',
+    localOrcaPort: 1,
+    localOrcaPath: '/',
+    autoConnect: true,
+    heartbeatIntervalMs: 60_000,
+    allowInsecureLoopback: true
+  })
+
+  const worker = await workerP
+  await assert.rejects(
+    () => worker.request('orcaTunnel.getState'),
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      return /unknown_method|unavailable|action_failed|no panel handler/i.test(msg)
+    }
+  )
+  await worker.deactivate().catch(() => {})
+  forceExitUnderOrca()
+})
