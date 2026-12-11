@@ -313,14 +313,16 @@ if [[ "$UPGRADE" -eq 1 ]]; then
   UNIT_DST="/etc/systemd/system/${SERVICE_NAME}.service"
   UNIT_BAK="${UNIT_DST}.bak.${STAMP}"
   UNIT_SRC="${SCRIPT_DIR}/orca-tunnel.service.example"
-  SWITCHED=0
+  OLD_MOVED=0
+  NEW_INSTALLED=0
+  UNIT_CHANGED=0
   TMP_TREE=""
 
   rollback_upgrade() {
     echo "error: upgrade failed — rolling back" >&2
-    if [[ "$SWITCHED" -eq 1 ]]; then
+    # Restore live tree if we moved it aside and/or installed a new prefix.
+    if [[ "$OLD_MOVED" -eq 1 || "$NEW_INSTALLED" -eq 1 ]]; then
       if [[ -d "$BACKUP" ]]; then
-        # Prefer rename restore: move broken live aside, then restore backup.
         if [[ -d "$PREFIX" ]]; then
           rm -rf "${PREFIX}.broken.${STAMP}" 2>/dev/null || true
           mv "$PREFIX" "${PREFIX}.broken.${STAMP}" 2>/dev/null || rm -rf "$PREFIX"
@@ -328,10 +330,12 @@ if [[ "$UPGRADE" -eq 1 ]]; then
         mv "$BACKUP" "$PREFIX"
         rm -rf "${PREFIX}.broken.${STAMP}" 2>/dev/null || true
       fi
-      if [[ -f "$UNIT_BAK" ]]; then
-        cp -a "$UNIT_BAK" "$UNIT_DST"
-        systemctl daemon-reload || true
-      fi
+    fi
+    if [[ "$UNIT_CHANGED" -eq 1 && -f "$UNIT_BAK" ]]; then
+      cp -a "$UNIT_BAK" "$UNIT_DST" || true
+      systemctl daemon-reload || true
+    fi
+    if [[ "$OLD_MOVED" -eq 1 || "$NEW_INSTALLED" -eq 1 || "$UNIT_CHANGED" -eq 1 ]]; then
       systemctl restart "$SERVICE_NAME" || true
     fi
   }
@@ -346,8 +350,10 @@ if [[ "$UPGRADE" -eq 1 ]]; then
 
   on_exit() {
     local ec=$?
-    if [[ "$ec" -ne 0 && "$SWITCHED" -eq 1 ]]; then
-      rollback_upgrade
+    if [[ "$ec" -ne 0 ]]; then
+      if [[ "$OLD_MOVED" -eq 1 || "$NEW_INSTALLED" -eq 1 || "$UNIT_CHANGED" -eq 1 ]]; then
+        rollback_upgrade
+      fi
     fi
     cleanup_staging
     exit "$ec"
@@ -394,23 +400,35 @@ if [[ "$UPGRADE" -eq 1 ]]; then
   fi
   echo "  expect: ${EXPECTED_VERSION}"
 
-  # Backup live release + unit, then rename-based switch (never rm -rf live first).
-  if [[ -d "$PREFIX" ]]; then
-    mv "$PREFIX" "$BACKUP"
-  fi
+  # Unit backup first (before any destructive live move), then rename-based switch.
   if [[ -f "$UNIT_DST" ]]; then
-    cp -a "$UNIT_DST" "$UNIT_BAK"
+    if ! cp -a "$UNIT_DST" "$UNIT_BAK"; then
+      echo "error: failed to backup unit ${UNIT_DST}" >&2
+      exit 1
+    fi
   fi
 
-  mv "$STAGING" "$PREFIX"
+  if [[ -d "$PREFIX" ]]; then
+    if ! mv "$PREFIX" "$BACKUP"; then
+      echo "error: failed to move live prefix aside" >&2
+      exit 1
+    fi
+    OLD_MOVED=1
+  fi
+
+  if ! mv "$STAGING" "$PREFIX"; then
+    echo "error: failed to install staging into ${PREFIX}" >&2
+    exit 1
+  fi
   STAGING=""
-  SWITCHED=1
+  NEW_INSTALLED=1
 
   esc_prefix="$(sed_escape "$PREFIX")"
   if ! sed -e "s|/opt/orca-tunnel|${esc_prefix}|g" "$UNIT_SRC" >"$UNIT_DST"; then
     echo "error: failed to write unit ${UNIT_DST}" >&2
     exit 1
   fi
+  UNIT_CHANGED=1
   if ! systemctl daemon-reload; then
     echo "error: systemctl daemon-reload failed" >&2
     exit 1
@@ -425,7 +443,9 @@ if [[ "$UPGRADE" -eq 1 ]]; then
     exit 1
   fi
 
-  SWITCHED=0
+  OLD_MOVED=0
+  NEW_INSTALLED=0
+  UNIT_CHANGED=0
   trap - EXIT
   cleanup_staging
   echo "done (upgrade)."

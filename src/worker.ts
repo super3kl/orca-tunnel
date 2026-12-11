@@ -250,6 +250,8 @@ async function prepareQrAsset(
           // ignore
         }
       }
+      // Drop any prior credential so a soft-failed rewrite cannot leave stale QR on disk.
+      await clearQrAssetLocked(gen, activation)
       return { ok: false, errorCode: 'qr.errEmpty' as const }
     }
   })

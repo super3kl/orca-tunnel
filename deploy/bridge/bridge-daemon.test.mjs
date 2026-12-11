@@ -1,21 +1,23 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
+import crypto from 'node:crypto'
 import { createServer } from 'node:http'
-import { after, test } from 'node:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from '../../server/node_modules/ws/wrapper.mjs'
 import { createRelayServer } from '../../server/relay-server.mjs'
 import {
   loadBridgeConfig,
+  rewriteUpgradeHost,
   runBridgeDaemon,
   toUint8Array,
   toUint8ArraySync
 } from './bridge-daemon.mjs'
-
-after(() => {
-  // Proxied native sockets / close-grace timers can keep the event loop alive.
-  setImmediate(() => process.exit(0))
-})
 
 const TOKEN = 'bridge-daemon-token-012345'
 const SERVER_ID = 'headless-1'
@@ -370,4 +372,266 @@ test('abort during reconnect wait settles without leaking signal listeners', asy
   assert.equal(result.stopped, true)
   assert.equal(process.listenerCount('SIGINT'), beforeSigint)
   assert.equal(process.listenerCount('SIGTERM'), beforeSigterm)
+})
+
+test('rewriteUpgradeHost replaces proxy Host with original authority', () => {
+  const state = { buf: null, done: false }
+  const req = Buffer.from(
+    'GET /_bridge HTTP/1.1\r\nHost: 127.0.0.1:54321\r\nUpgrade: websocket\r\n\r\n',
+    'latin1'
+  )
+  const out = rewriteUpgradeHost(req, 'relay.example.com', state)
+  assert.ok(out)
+  assert.match(out.toString('latin1'), /^Host: relay\.example\.com$/m)
+  assert.ok(!out.toString('latin1').includes('54321'))
+})
+
+function makeTlsFixtures() {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-bridge-tls-'))
+  execFileSync('openssl', ['genrsa', '-out', join(dir, 'ca.key'), '2048'], { stdio: 'pipe' })
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-new',
+      '-nodes',
+      '-key',
+      join(dir, 'ca.key'),
+      '-sha256',
+      '-days',
+      '1',
+      '-out',
+      join(dir, 'ca.crt'),
+      '-subj',
+      '/CN=OrcaBridgeTestCA'
+    ],
+    { stdio: 'pipe' }
+  )
+  execFileSync('openssl', ['genrsa', '-out', join(dir, 'server.key'), '2048'], { stdio: 'pipe' })
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-new',
+      '-key',
+      join(dir, 'server.key'),
+      '-out',
+      join(dir, 'server.csr'),
+      '-subj',
+      '/CN=127.0.0.1'
+    ],
+    { stdio: 'pipe' }
+  )
+  writeFileSync(join(dir, 'ext.cnf'), 'subjectAltName=IP:127.0.0.1\n')
+  execFileSync(
+    'openssl',
+    [
+      'x509',
+      '-req',
+      '-in',
+      join(dir, 'server.csr'),
+      '-CA',
+      join(dir, 'ca.crt'),
+      '-CAkey',
+      join(dir, 'ca.key'),
+      '-CAcreateserial',
+      '-out',
+      join(dir, 'server.crt'),
+      '-days',
+      '1',
+      '-sha256',
+      '-extfile',
+      join(dir, 'ext.cnf')
+    ],
+    { stdio: 'pipe' }
+  )
+  return {
+    dir,
+    ca: readFileSync(join(dir, 'ca.crt')),
+    key: readFileSync(join(dir, 'server.key')),
+    cert: readFileSync(join(dir, 'server.crt'))
+  }
+}
+
+/** Minimal TLS upstream that completes WS upgrade and records Host / SNI / auth. */
+function createTlsBridgePeer(fixtures) {
+  /** @type {{ host: string | null, servername: string | boolean | null, sawToken: boolean }} */
+  const seen = { host: null, servername: null, sawToken: false }
+  const server = tls.createServer(
+    { key: fixtures.key, cert: fixtures.cert, rejectUnauthorized: true },
+    (sock) => {
+      seen.servername = sock.servername ?? null
+      let buf = Buffer.alloc(0)
+      let upgraded = false
+      sock.on('data', (chunk) => {
+        if (!upgraded) {
+          buf = Buffer.concat([buf, chunk])
+          const text = buf.toString('latin1')
+          if (!text.includes('\r\n\r\n')) return
+          seen.host = /\r\nhost:\s*([^\r]+)/i.exec(text)?.[1]?.trim() ?? null
+          const key = /Sec-WebSocket-Key:\s*(\S+)/i.exec(text)?.[1]
+          if (!key) return
+          upgraded = true
+          const accept = crypto
+            .createHash('sha1')
+            .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+            .digest('base64')
+          sock.write(
+            `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+          )
+          chunk = buf.subarray(Buffer.byteLength(text.slice(0, text.indexOf('\r\n\r\n') + 4), 'latin1'))
+          buf = Buffer.alloc(0)
+          if (chunk.length === 0) return
+        }
+        // Masked WS client text frames (auth JSON).
+        if (chunk.length >= 6 && (chunk[0] & 0x0f) === 0x1) {
+          let len = chunk[1] & 127
+          let off = 2
+          if (len === 126) {
+            len = chunk.readUInt16BE(2)
+            off = 4
+          }
+          const mask = chunk.subarray(off, off + 4)
+          const payload = chunk.subarray(off + 4, off + 4 + len)
+          const plain = Buffer.from(payload.map((b, i) => b ^ mask[i % 4])).toString()
+          if (plain.includes(TOKEN)) seen.sawToken = true
+          if (plain.includes('"type":"auth"')) {
+            const body = Buffer.from('{"type":"auth_ok","heartbeatMs":60000}')
+            sock.write(Buffer.concat([Buffer.from([0x81, body.length]), body]))
+          }
+        }
+      })
+    }
+  )
+  return {
+    seen,
+    async listen() {
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      return server.address().port
+    },
+    async close() {
+      await new Promise((r) => server.close(r))
+    }
+  }
+}
+
+test('wss dial uses TLS with trusted CA, correct Host, and never falls back to plaintext', async () => {
+  const fixtures = makeTlsFixtures()
+  const peer = createTlsBridgePeer(fixtures)
+  const port = await peer.listen()
+  const cfg = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `127.0.0.1:${port}`,
+    ORCA_TUNNEL_SERVER_ID: 'tls-ok',
+    ORCA_TUNNEL_TOKEN: TOKEN
+  })
+  assert.match(cfg.bridgeUrl, /^wss:/)
+  assert.equal(cfg.allowInsecureLoopback, false)
+  const ac = new AbortController()
+  const p = runBridgeDaemon(cfg, {
+    WebSocketImpl: globalThis.WebSocket,
+    signal: ac.signal,
+    tlsCa: fixtures.ca
+  })
+  for (let i = 0; i < 80 && !peer.seen.sawToken; i++) {
+    await new Promise((r) => setTimeout(r, 25))
+  }
+  assert.equal(peer.seen.host, `127.0.0.1:${port}`)
+  assert.equal(peer.seen.sawToken, true)
+  ac.abort()
+  await p
+  await peer.close()
+  rmSync(fixtures.dir, { recursive: true, force: true })
+})
+
+test('wss dial rejects untrusted self-signed cert and never sends token on plaintext peer', async () => {
+  const fixtures = makeTlsFixtures()
+  // Self-signed peer: use server cert as its own CA (not in trust store for client).
+  const peer = createTlsBridgePeer(fixtures)
+  const port = await peer.listen()
+  const cfg = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `127.0.0.1:${port}`,
+    ORCA_TUNNEL_SERVER_ID: 'tls-bad',
+    ORCA_TUNNEL_TOKEN: TOKEN
+  })
+  const ac = new AbortController()
+  const p = runBridgeDaemon(cfg, {
+    WebSocketImpl: globalThis.WebSocket,
+    signal: ac.signal
+    // no tlsCa → system trust only → self-signed rejected
+  })
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(peer.seen.sawToken, false)
+  ac.abort()
+  await p
+  await peer.close()
+
+  // Plaintext masquerade must not observe the token when product uses wss.
+  let plainSaw = false
+  const plain = net.createServer((s) => {
+    s.on('data', (b) => {
+      if (b.toString('utf8').includes(TOKEN)) plainSaw = true
+      s.end()
+    })
+  })
+  await new Promise((r) => plain.listen(0, '127.0.0.1', r))
+  const plainPort = plain.address().port
+  const cfg2 = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `127.0.0.1:${plainPort}`,
+    ORCA_TUNNEL_SERVER_ID: 'tls-plain',
+    ORCA_TUNNEL_TOKEN: TOKEN
+  })
+  const ac2 = new AbortController()
+  const p2 = runBridgeDaemon(cfg2, { WebSocketImpl: globalThis.WebSocket, signal: ac2.signal })
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(plainSaw, false)
+  ac2.abort()
+  await p2
+  await new Promise((r) => plain.close(r))
+  rmSync(fixtures.dir, { recursive: true, force: true })
+})
+
+test('auth_err then abort disposes bridge dial with zero leftover peers', async () => {
+  const peers = new Set()
+  let upgrades = 0
+  const server = net.createServer((s) => {
+    peers.add(s)
+    s.on('error', () => {})
+    s.on('close', () => peers.delete(s))
+    let upgraded = false
+    s.on('data', (b) => {
+      if (upgraded) return
+      const key = /Sec-WebSocket-Key:\s*(\S+)/i.exec(b.toString())?.[1]
+      if (!key) return
+      upgraded = true
+      upgrades++
+      const accept = crypto
+        .createHash('sha1')
+        .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+        .digest('base64')
+      s.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+      )
+      setTimeout(() => {
+        const body = Buffer.from('{"type":"auth_err"}')
+        s.write(Buffer.concat([Buffer.from([0x81, body.length]), body]))
+      }, 20)
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const cfg = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `127.0.0.1:${server.address().port}`,
+    ORCA_TUNNEL_SERVER_ID: 'auth-rej',
+    ORCA_TUNNEL_TOKEN: TOKEN,
+    ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: '1'
+  })
+  const ac = new AbortController()
+  const p = runBridgeDaemon(cfg, { signal: ac.signal })
+  await new Promise((r) => setTimeout(r, 2400))
+  assert.ok(upgrades >= 1)
+  ac.abort()
+  await p
+  await new Promise((r) => setTimeout(r, 450))
+  assert.equal(peers.size, 0)
+  await new Promise((r) => server.close(r))
 })
