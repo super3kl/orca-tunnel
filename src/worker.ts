@@ -2,8 +2,9 @@
  * Orca trusted-worker entry: secrets, storage, settings, status bar, commands, RPCs.
  */
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve as resolvePath, sep as pathSep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -52,108 +53,206 @@ const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const QR_ASSET_REL = 'assets/qr-latest.svg'
 const QR_ASSET_ABS = join(PLUGIN_ROOT, QR_ASSET_REL)
 let qrWriteGen = 0
+let qrOpChain: Promise<unknown> = Promise.resolve()
+let qrSeq = 0
 
-async function clearQrAsset(): Promise<void> {
-  const { unlink } = await import('node:fs/promises')
+function beginQrRequest(): { gen: number; activation: number } {
+  const gen = ++qrWriteGen
+  return { gen, activation: activationGen }
+}
+
+function isQrRequestCurrent(gen: number, activation: number): boolean {
+  return !disposed && gen === qrWriteGen && activation === activationGen
+}
+
+function enqueueQrOp<T>(op: () => Promise<T>): Promise<T> {
+  const run = qrOpChain.then(op, op)
+  qrOpChain = run.then(
+    () => undefined,
+    () => undefined
+  )
+  return run
+}
+
+function assertSafeQrDir(fs: typeof import('node:fs'), dir: string): void {
+  // Refuse symlink assets dir and symlink ancestors within PLUGIN_ROOT only.
+  // Do not walk above the plugin root (macOS /tmp → /private/tmp is a symlink).
+  const root = resolvePath(PLUGIN_ROOT)
+  let cur = resolvePath(dir)
+  for (;;) {
+    if (cur !== root && !cur.startsWith(root + pathSep)) return
+    let st: import('node:fs').Stats
+    try {
+      st = fs.lstatSync(cur)
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? (err as { code?: string }).code : ''
+      if (code === 'ENOENT') {
+        const parent = dirname(cur)
+        if (parent === cur || cur === root) return
+        cur = parent
+        continue
+      }
+      throw err
+    }
+    if (st.isSymbolicLink()) {
+      const e = new Error('QR assets path must not be a symlink') as Error & { code?: string }
+      e.code = 'ELOOP'
+      throw e
+    }
+    if (cur === root) return
+    const parent = dirname(cur)
+    if (parent === cur) return
+    cur = parent
+  }
+}
+
+async function clearQrAssetLocked(
+  gen: number,
+  activation: number,
+  opts?: { force?: boolean }
+): Promise<void> {
+  if (!opts?.force && !isQrRequestCurrent(gen, activation)) return
+  const fs = await import('node:fs')
+  if (!opts?.force && !isQrRequestCurrent(gen, activation)) return
   try {
-    await unlink(QR_ASSET_ABS)
+    assertSafeQrDir(fs, dirname(QR_ASSET_ABS))
+  } catch {
+    return
+  }
+  try {
+    const st = fs.lstatSync(QR_ASSET_ABS)
+    if (st.isSymbolicLink()) {
+      // Replace a destination symlink by unlinking the link itself only.
+      fs.unlinkSync(QR_ASSET_ABS)
+      return
+    }
+  } catch {
+    // absent
+    return
+  }
+  if (!opts?.force && !isQrRequestCurrent(gen, activation)) return
+  try {
+    fs.unlinkSync(QR_ASSET_ABS)
   } catch {
     // absent is fine
   }
 }
 
+async function clearQrAsset(): Promise<void> {
+  const { gen, activation } = beginQrRequest()
+  await enqueueQrOp(() => clearQrAssetLocked(gen, activation))
+}
+
 /**
- * Secure QR asset write: 0700 dir, exclusive temp (0600, wx/O_EXCL), atomic replace.
- * Encode failure clears any prior asset. Write failure soft-fails (ok:false) so
- * generatePairing can still return the pairing URL.
+ * Secure QR asset write: 0700 dir (non-symlink), exclusive temp (0600, wx),
+ * atomic rename over target (no pre-unlink). Soft-fails on write errors.
  */
 async function prepareQrAsset(
   text: string,
-  opts?: { write?: boolean; gen?: number }
+  opts?: { write?: boolean; gen?: number; activation?: number }
 ): Promise<import('./protocol.ts').PrepareQrResult> {
-  const fs = await import('node:fs')
-  const fsp = await import('node:fs/promises')
-  const path = await import('node:path')
-  const encoded = encodeQr(typeof text === 'string' ? text : '')
-  const unlinkQuiet = async () => {
+  const captured =
+    opts?.gen != null && opts?.activation != null
+      ? { gen: opts.gen, activation: opts.activation }
+      : beginQrRequest()
+  const { gen, activation } = captured
+
+  return enqueueQrOp(async () => {
+    const encoded = encodeQr(typeof text === 'string' ? text : '')
+    if (!isQrRequestCurrent(gen, activation)) {
+      return { ok: false, errorCode: 'qr.errEmpty' as const }
+    }
+    if (!encoded.ok) {
+      await clearQrAssetLocked(gen, activation)
+      return {
+        ok: false,
+        errorCode: encoded.errorCode,
+        maxBytes: encoded.maxBytes,
+        inputBytes: encoded.inputBytes
+      }
+    }
+    if (opts?.write === false) {
+      await clearQrAssetLocked(gen, activation)
+      return {
+        ok: true,
+        src: QR_ASSET_REL,
+        version: encoded.version,
+        size: encoded.size
+      }
+    }
+
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    if (!isQrRequestCurrent(gen, activation)) {
+      return { ok: false, errorCode: 'qr.errEmpty' as const }
+    }
+    const dir = path.dirname(QR_ASSET_ABS)
+    let tmp: string | null = null
     try {
-      await fsp.unlink(QR_ASSET_ABS)
-    } catch {
-      // absent is fine
-    }
-  }
-  if (!encoded.ok) {
-    await unlinkQuiet()
-    return {
-      ok: false,
-      errorCode: encoded.errorCode,
-      maxBytes: encoded.maxBytes,
-      inputBytes: encoded.inputBytes
-    }
-  }
-  if (opts?.write === false) {
-    await unlinkQuiet()
-    return {
-      ok: true,
-      src: QR_ASSET_REL,
-      version: encoded.version,
-      size: encoded.size
-    }
-  }
-  const currentGen = typeof qrWriteGen === 'number' ? qrWriteGen : 0
-  const gen = opts?.gen ?? currentGen
-  const dir = path.dirname(QR_ASSET_ABS)
-  try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-    try {
-      fs.chmodSync(dir, 0o700)
-    } catch {
-      // ignore
-    }
-    const tmp = path.join(dir, `.qr-${process.pid}-${Date.now()}.svg.tmp`)
-    let fd: number | null = null
-    try {
-      fd = fs.openSync(tmp, 'wx', 0o600)
-      fs.writeFileSync(fd, encoded.svg, 'utf8')
-      fs.closeSync(fd)
-      fd = null
-      await unlinkQuiet()
-      fs.renameSync(tmp, QR_ASSET_ABS)
+      assertSafeQrDir(fs, dir)
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+      assertSafeQrDir(fs, dir)
+      try {
+        fs.chmodSync(dir, 0o700)
+      } catch {
+        // ignore chmod failures on existing dirs we own
+      }
+      if (!isQrRequestCurrent(gen, activation)) {
+        return { ok: false, errorCode: 'qr.errEmpty' as const }
+      }
+      tmp = path.join(dir, `.qr-${process.pid}-${++qrSeq}-${randomUUID()}.svg.tmp`)
+      const fd = fs.openSync(tmp, 'wx', 0o600)
+      try {
+        fs.writeFileSync(fd, encoded.svg, 'utf8')
+      } finally {
+        fs.closeSync(fd)
+      }
+      if (!isQrRequestCurrent(gen, activation)) {
+        try {
+          fs.unlinkSync(tmp)
+        } catch {
+          // ignore
+        }
+        return { ok: false, errorCode: 'qr.errEmpty' as const }
+      }
+      // Atomic replace: rename over destination without unlinking first.
+      const fsp = await import('node:fs/promises')
+      if (!isQrRequestCurrent(gen, activation)) {
+        try {
+          fs.unlinkSync(tmp)
+        } catch {
+          // ignore
+        }
+        return { ok: false, errorCode: 'qr.errEmpty' as const }
+      }
+      await fsp.rename(tmp, QR_ASSET_ABS)
+      tmp = null
       try {
         fs.chmodSync(QR_ASSET_ABS, 0o600)
       } catch {
         // ignore
       }
-    } catch (err) {
-      if (fd != null) {
+      if (!isQrRequestCurrent(gen, activation)) {
+        // Superseded after rename: do not unlink the newer target; just fail.
+        return { ok: false, errorCode: 'qr.errEmpty' as const }
+      }
+      return {
+        ok: true,
+        src: QR_ASSET_REL,
+        version: encoded.version,
+        size: encoded.size
+      }
+    } catch {
+      if (tmp) {
         try {
-          fs.closeSync(fd)
+          fs.unlinkSync(tmp)
         } catch {
           // ignore
         }
       }
-      try {
-        fs.unlinkSync(tmp)
-      } catch {
-        // ignore
-      }
-      throw err
+      return { ok: false, errorCode: 'qr.errEmpty' as const }
     }
-    if (typeof qrWriteGen === 'number' && gen !== qrWriteGen) {
-      await unlinkQuiet()
-      return { ok: false, errorCode: 'qr.errEmpty' }
-    }
-    return {
-      ok: true,
-      src: QR_ASSET_REL,
-      version: encoded.version,
-      size: encoded.size
-    }
-  } catch {
-    // Soft-fail (EACCES / read-only install dir): keep pairing URL usable
-    await unlinkQuiet()
-    return { ok: false, errorCode: 'qr.errEmpty' }
-  }
+  })
 }
 
 const execFileAsync = promisify(execFile)
@@ -246,7 +345,10 @@ export function setWorkerOptions(options: WorkerOptions = {}): void {
 
 function withFleet(state: BridgeState): BridgeState {
   const locale = activeLocale(state.config)
-  return localizeBridgeState({ ...state, fleet: lastFleet }, locale)
+  return localizeBridgeState(
+    { ...state, fleet: lastFleet, configGen: diagnoseConfigGen },
+    locale
+  )
 }
 
 function publish(state: BridgeState): BridgeState {
@@ -357,6 +459,7 @@ function currentState(): BridgeState {
     status: 'stopped',
     config: { ...config },
     hasToken: token.length > 0,
+    configGen: diagnoseConfigGen,
     latencyMs: null,
     connectedAt: null,
     activeSessions: 0,
@@ -1464,10 +1567,10 @@ export default async function activate(
         errorCode: 'worker.configureFirst' as const
       }
     }
-    const writeGen = ++qrWriteGen
+    const req = beginQrRequest()
     try {
       const pairingUrl = await runOrcaPair(platform)
-      if (writeGen !== qrWriteGen) {
+      if (!isQrRequestCurrent(req.gen, req.activation)) {
         return {
           ok: false as const,
           error: t(locale, 'pairing.errCliFailed'),
@@ -1476,7 +1579,7 @@ export default async function activate(
       }
       const rewritten = rewritePairingEndpoint(pairingUrl, config.relayHost, config.serverId)
       if (!rewritten.ok) {
-        await clearQrAsset()
+        await prepareQrAsset('', { write: false, gen: req.gen, activation: req.activation })
         return {
           ok: false as const,
           error:
@@ -1495,7 +1598,8 @@ export default async function activate(
       // Mobile pairing writes a QR asset; desktop clears any prior credential file.
       const qr = await prepareQrAsset(rewritten.pairingUrl, {
         write: platform === 'mobile',
-        gen: writeGen
+        gen: req.gen,
+        activation: req.activation
       })
       if (platform !== 'mobile') {
         return {
@@ -1520,7 +1624,7 @@ export default async function activate(
         qrErrorCode: qr.errorCode
       }
     } catch (err) {
-      await clearQrAsset()
+      await prepareQrAsset('', { write: false, gen: req.gen, activation: req.activation })
       const detail = redactSecrets(err instanceof Error ? err.message : String(err), [token])
         .replace(/\s+/g, ' ')
         .trim()
@@ -1544,10 +1648,10 @@ export default async function activate(
         errorCode: 'worker.configureFirst' as const
       }
     }
-    const writeGen = ++qrWriteGen
+    const req = beginQrRequest()
     const rewritten = rewritePairingEndpoint(pairing, config.relayHost, config.serverId)
     if (!rewritten.ok) {
-      await clearQrAsset()
+      await prepareQrAsset('', { write: false, gen: req.gen, activation: req.activation })
       return {
         ok: false as const,
         error:
@@ -1563,8 +1667,20 @@ export default async function activate(
         ...(rewritten.errorDetail ? { errorDetail: rewritten.errorDetail } : {})
       }
     }
-    // Manual rewrite is treated as mobile QR flow (user may want to scan).
-    const qr = await prepareQrAsset(rewritten.pairingUrl, { write: true, gen: writeGen })
+    // Only mobile scope writes QR; runtime/desktop clears any prior asset.
+    const writeQr = rewritten.payload.scope !== 'runtime'
+    const qr = await prepareQrAsset(rewritten.pairingUrl, {
+      write: writeQr,
+      gen: req.gen,
+      activation: req.activation
+    })
+    if (!writeQr) {
+      return {
+        ok: true as const,
+        pairingUrl: rewritten.pairingUrl,
+        endpoint: rewritten.endpoint
+      }
+    }
     if (qr.ok) {
       return {
         ok: true as const,
@@ -1591,9 +1707,15 @@ export default async function activate(
 
   orca.panels.handle('orcaTunnel.diagnose', async () => runDiagnose(gen))
 
-  orca.panels.handle('orcaTunnel.prepareQr', async (input) =>
-    prepareQrAsset(typeof input?.text === 'string' ? input.text : '')
-  )
+  orca.panels.handle('orcaTunnel.prepareQr', async (input) => {
+    const req = beginQrRequest()
+    const text = typeof input?.text === 'string' ? input.text : ''
+    return prepareQrAsset(text, {
+      write: text.length > 0,
+      gen: req.gen,
+      activation: req.activation
+    })
+  })
 
   // Fenced autoConnect: deactivate during activation must not spawn a bridge afterwards.
   if (config.autoConnect && token && config.relayHost) {
@@ -1613,11 +1735,14 @@ export default async function activate(
 }
 
 export async function deactivate(): Promise<void> {
+  const req = beginQrRequest()
   disposed = true
   activationGen++
-  qrWriteGen++
   invalidateFleetState()
-  await clearQrAsset()
+  // Drain in-flight QR ops, then force-delete any credential file.
+  await enqueueQrOp(async () => {
+    await clearQrAssetLocked(req.gen, req.activation, { force: true })
+  })
   if (bridge) {
     await bridge.dispose()
     bridge = null

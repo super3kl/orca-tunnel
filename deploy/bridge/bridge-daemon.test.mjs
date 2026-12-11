@@ -5,12 +5,16 @@ import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from '../../server/node_modules/ws/wrapper.mjs'
 import { createRelayServer } from '../../server/relay-server.mjs'
-import { loadBridgeConfig, runBridgeDaemon, toUint8Array } from './bridge-daemon.mjs'
+import {
+  loadBridgeConfig,
+  runBridgeDaemon,
+  toUint8Array,
+  toUint8ArraySync
+} from './bridge-daemon.mjs'
 
 after(() => {
-  if (process.env.ORCA_PLUGIN_TEST_ROOT) {
-    setImmediate(() => process.exit(0))
-  }
+  // Proxied native sockets / close-grace timers can keep the event loop alive.
+  setImmediate(() => process.exit(0))
 })
 
 const TOKEN = 'bridge-daemon-token-012345'
@@ -116,6 +120,16 @@ test('toUint8Array accepts Blob, ArrayBuffer, and Uint8Array', async () => {
   }
 })
 
+test('toUint8ArraySync is zero-microtask for ArrayBuffer views', () => {
+  const u8 = new Uint8Array([0xb1, 0xb3])
+  assert.deepEqual(toUint8ArraySync(u8), u8)
+  assert.deepEqual(
+    toUint8ArraySync(u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)),
+    u8
+  )
+  assert.equal(toUint8ArraySync(new Blob([u8])), null)
+})
+
 test('native WebSocket factory: text+binary echo through relay with early frames and clean abort', async () => {
   const NativeWS = globalThis.WebSocket
   assert.equal(typeof NativeWS, 'function')
@@ -194,6 +208,95 @@ test('native WebSocket factory: text+binary echo through relay with early frames
   await daemonPromise
   await relay.close()
   await echo.close()
+})
+
+test('mixed B1/T2/B3/T4 local→remote order is preserved', async () => {
+  const NativeWS = globalThis.WebSocket
+  const relay = createRelayServer({
+    bind: '127.0.0.1',
+    port: 0,
+    token: TOKEN,
+    authTimeoutMs: 2000,
+    heartbeatMs: 60_000,
+    log: () => {}
+  })
+  const addr = await relay.listen()
+
+  /** Local server that bursts B1,T2,B3,T4 on connect. */
+  const httpServer = createServer((_req, res) => {
+    res.writeHead(200)
+    res.end('ok')
+  })
+  const wss = new WebSocketServer({ server: httpServer })
+  wss.on('connection', (ws) => {
+    ws.once('message', () => {
+      ws.send(Buffer.from([0xb1]), { binary: true })
+      ws.send('T2')
+      ws.send(Buffer.from([0xb3]), { binary: true })
+      ws.send('T4')
+    })
+  })
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
+  const localPort = httpServer.address().port
+
+  const cfg = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `${addr.host}:${addr.port}`,
+    ORCA_TUNNEL_SERVER_ID: 'order-1',
+    ORCA_TUNNEL_TOKEN: TOKEN,
+    ORCA_TUNNEL_LOCAL_PORT: String(localPort),
+    ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: '1'
+  })
+  const ac = new AbortController()
+  const daemonPromise = runBridgeDaemon(cfg, {
+    WebSocketImpl: NativeWS,
+    LocalWebSocketImpl: NativeWS,
+    signal: ac.signal
+  })
+
+  for (let i = 0; i < 50; i++) {
+    const res = await fetch(`http://${addr.host}:${addr.port}/api/servers`, {
+      headers: { Authorization: `Bearer ${TOKEN}` }
+    })
+    const body = await res.json()
+    if (body.servers?.some((s) => s.serverId === 'order-1')) break
+    await new Promise((r) => setTimeout(r, 50))
+  }
+
+  const client = await openWs(`ws://${addr.host}:${addr.port}/s/order-1`)
+  const received = []
+  const gotFour = new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('order burst timeout')), 5000)
+    const onMessage = (ev) => {
+      const data = ev.data
+      const isBinary =
+        data instanceof ArrayBuffer ||
+        (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(data))
+      received.push({
+        isBinary,
+        text: isBinary ? null : Buffer.from(data).toString('utf8'),
+        bin0: isBinary ? Buffer.from(data)[0] : null
+      })
+      if (received.length >= 4) {
+        clearTimeout(t)
+        client.removeEventListener('message', onMessage)
+        resolve(undefined)
+      }
+    }
+    client.addEventListener('message', onMessage)
+  })
+  client.send('go')
+  await gotFour
+  assert.equal(received[0].isBinary, true)
+  assert.equal(received[0].bin0, 0xb1)
+  assert.equal(received[1].text, 'T2')
+  assert.equal(received[2].isBinary, true)
+  assert.equal(received[2].bin0, 0xb3)
+  assert.equal(received[3].text, 'T4')
+
+  ac.abort()
+  await daemonPromise
+  await relay.close()
+  await new Promise((resolve) => wss.close(() => httpServer.close(resolve)))
 })
 
 test('CLI child: SIGTERM exits 0; relay drop triggers reconnect', async () => {

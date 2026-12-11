@@ -188,16 +188,55 @@ resolve_commit() {
   git -C "$REPO_ROOT" rev-parse --verify "${ref}^{commit}"
 }
 
+# Portable bind allowlist (Bash 3.2 + Linux). Rejects silently-broken char classes with \[].
+validate_bind() {
+  local b="$1"
+  if [[ "$b" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    return 0
+  fi
+  if [[ "$b" == "localhost" || "$b" == "::" ]]; then
+    return 0
+  fi
+  # Bracketed IPv6, e.g. [::1]
+  if [[ "$b" =~ ^\[[0-9A-Fa-f:]+\]$ ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# Map wildcard / any-address binds to a loopback probe target for curl.
+health_probe_host() {
+  local bind="$1"
+  case "$bind" in
+    0.0.0.0) printf '%s' '127.0.0.1' ;;
+    ::) printf '%s' '[::1]' ;;
+    *) printf '%s' "$bind" ;;
+  esac
+}
+
 health_check() {
   local bind="$1"
   local port="$2"
-  local url="http://${bind}:${port}/health"
-  local body
+  local expected="$3"
+  local probe host_url url body
+  probe="$(health_probe_host "$bind")"
+  # IPv6 literals must keep brackets in the URL host.
+  host_url="$probe"
+  url="http://${host_url}:${port}/health"
   body="$(curl -fsS --connect-timeout 3 --max-time 8 "$url")" || return 1
-  printf '%s' "$body" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' || return 1
-  if [[ -n "$EXPECTED_VERSION" ]]; then
-    printf '%s' "$body" | grep -q "\"version\"[[:space:]]*:[[:space:]]*\"${EXPECTED_VERSION}\"" || return 1
-  fi
+  # Strict JSON parse via Node (no grep regex that treats '.' as wildcard).
+  EXPECTED_VERSION_FOR_NODE="$expected" node -e '
+    const fs = require("fs");
+    const expected = process.env.EXPECTED_VERSION_FOR_NODE || "";
+    let raw = "";
+    try { raw = fs.readFileSync(0, "utf8"); } catch { process.exit(1); }
+    if (Buffer.byteLength(raw) > 65536) process.exit(1);
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { process.exit(1); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) process.exit(1);
+    if (parsed.ok !== true) process.exit(1);
+    if (typeof parsed.version !== "string" || parsed.version !== expected) process.exit(1);
+  ' <<<"$body" || return 1
   return 0
 }
 
@@ -217,17 +256,24 @@ if [[ "$UPGRADE" -eq 1 ]]; then
   HEALTH_PORT="$PORT"
   if [[ -f "$ENV_FILE" ]]; then
     if env_bind="$(read_env_kv "$ENV_FILE" ORCA_TUNNEL_BIND)"; then
-      if [[ "$env_bind" =~ ^[A-Za-z0-9.:_\[\]-]+$ ]]; then
+      if validate_bind "$env_bind"; then
         HEALTH_BIND="$env_bind"
+      else
+        echo "error: invalid ORCA_TUNNEL_BIND in ${ENV_FILE}: ${env_bind}" >&2
+        exit 1
       fi
     fi
     if env_port="$(read_env_kv "$ENV_FILE" ORCA_TUNNEL_PORT)"; then
       if [[ "$env_port" =~ ^[0-9]+$ ]] && (( env_port >= 1 && env_port <= 65535 )); then
         HEALTH_PORT="$env_port"
+      else
+        echo "error: invalid ORCA_TUNNEL_PORT in ${ENV_FILE}: ${env_port}" >&2
+        exit 1
       fi
     fi
   fi
-  echo "  health: ${HEALTH_BIND}:${HEALTH_PORT}"
+  HEALTH_PROBE="$(health_probe_host "$HEALTH_BIND")"
+  echo "  health: ${HEALTH_PROBE}:${HEALTH_PORT}"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "+ git -C ${REPO_ROOT} fetch --tags --quiet"
@@ -237,9 +283,10 @@ if [[ "$UPGRADE" -eq 1 ]]; then
     echo "+ resolve ${ACTIVE_REF} to commit (fail closed)"
     echo "+ stage release under ${PREFIX}.staging.*"
     echo "+ npm ci --omit=dev --ignore-scripts in staging"
-    echo "+ backup live ${PREFIX} + unit; atomic switch"
+    echo "+ read expected version from staging server/package.json"
+    echo "+ backup live ${PREFIX} + unit; rename-based switch"
     echo "+ systemctl restart ${SERVICE_NAME}"
-    echo "+ curl health ${HEALTH_BIND}:${HEALTH_PORT} (ok+version ${EXPECTED_VERSION})"
+    echo "+ curl health ${HEALTH_PROBE}:${HEALTH_PORT} (strict JSON ok+version)"
     echo "+ on failure: restore backup + old unit and restart"
     echo "done (upgrade dry-run)."
     exit 0
@@ -266,28 +313,52 @@ if [[ "$UPGRADE" -eq 1 ]]; then
   UNIT_DST="/etc/systemd/system/${SERVICE_NAME}.service"
   UNIT_BAK="${UNIT_DST}.bak.${STAMP}"
   UNIT_SRC="${SCRIPT_DIR}/orca-tunnel.service.example"
+  SWITCHED=0
+  TMP_TREE=""
 
   rollback_upgrade() {
     echo "error: upgrade failed — rolling back" >&2
-    if [[ -d "$BACKUP" ]]; then
-      rm -rf "$PREFIX"
-      mv "$BACKUP" "$PREFIX"
+    if [[ "$SWITCHED" -eq 1 ]]; then
+      if [[ -d "$BACKUP" ]]; then
+        # Prefer rename restore: move broken live aside, then restore backup.
+        if [[ -d "$PREFIX" ]]; then
+          rm -rf "${PREFIX}.broken.${STAMP}" 2>/dev/null || true
+          mv "$PREFIX" "${PREFIX}.broken.${STAMP}" 2>/dev/null || rm -rf "$PREFIX"
+        fi
+        mv "$BACKUP" "$PREFIX"
+        rm -rf "${PREFIX}.broken.${STAMP}" 2>/dev/null || true
+      fi
+      if [[ -f "$UNIT_BAK" ]]; then
+        cp -a "$UNIT_BAK" "$UNIT_DST"
+        systemctl daemon-reload || true
+      fi
+      systemctl restart "$SERVICE_NAME" || true
     fi
-    if [[ -f "$UNIT_BAK" ]]; then
-      cp -a "$UNIT_BAK" "$UNIT_DST"
-      systemctl daemon-reload || true
-    fi
-    systemctl restart "$SERVICE_NAME" || true
-    rm -rf "$STAGING" 2>/dev/null || true
   }
+
+  cleanup_staging() {
+    rm -rf "$TMP_TREE" 2>/dev/null || true
+    if [[ -n "$STAGING" && -d "$STAGING" ]]; then
+      rm -rf "$STAGING" 2>/dev/null || true
+    fi
+    rm -rf "${PREFIX}.broken.${STAMP}" 2>/dev/null || true
+  }
+
+  on_exit() {
+    local ec=$?
+    if [[ "$ec" -ne 0 && "$SWITCHED" -eq 1 ]]; then
+      rollback_upgrade
+    fi
+    cleanup_staging
+    exit "$ec"
+  }
+  trap on_exit EXIT
 
   mkdir -p "$STAGING/server" "$STAGING/src" "$ENV_DIR"
 
   # Materialize staging from the resolved commit without touching the live prefix
   # or mutating the operator's working tree checkout.
   TMP_TREE="$(mktemp -d "${TMPDIR:-/tmp}/orca-tunnel-tree.XXXXXX")"
-  cleanup_tree() { rm -rf "$TMP_TREE" "$STAGING" 2>/dev/null || true; }
-  trap 'rollback_upgrade; cleanup_tree' ERR
 
   git -C "$REPO_ROOT" archive --format=tar "$ACTIVE_COMMIT" \
     src/wire.mjs server/relay-server.mjs server/package.json server/package-lock.json \
@@ -300,6 +371,7 @@ if [[ "$UPGRADE" -eq 1 ]]; then
     cp "$TMP_TREE/server/package-lock.json" "$STAGING/server/package-lock.json"
   fi
   rm -rf "$TMP_TREE"
+  TMP_TREE=""
 
   for f in "$STAGING/src/wire.mjs" "$STAGING/server/relay-server.mjs" "$STAGING/server/package.json"; do
     if [[ ! -s "$f" ]]; then
@@ -310,31 +382,52 @@ if [[ "$UPGRADE" -eq 1 ]]; then
 
   (cd "$STAGING/server" && npm ci --omit=dev --ignore-scripts)
 
-  # Backup live release + unit, then switch
+  # Expected version from the staged package; fall back to env/default when absent.
+  if ! EXPECTED_VERSION="$(node -e '
+    const fs = require("fs");
+    let p = {};
+    try { p = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { process.exit(1); }
+    if (typeof p.version === "string" && p.version.length > 0) process.stdout.write(p.version);
+    else process.exit(2);
+  ' "$STAGING/server/package.json")"; then
+    EXPECTED_VERSION="${ORCA_TUNNEL_EXPECTED_VERSION:-0.3.0}"
+  fi
+  echo "  expect: ${EXPECTED_VERSION}"
+
+  # Backup live release + unit, then rename-based switch (never rm -rf live first).
   if [[ -d "$PREFIX" ]]; then
-    cp -a "$PREFIX" "$BACKUP"
+    mv "$PREFIX" "$BACKUP"
   fi
   if [[ -f "$UNIT_DST" ]]; then
     cp -a "$UNIT_DST" "$UNIT_BAK"
   fi
 
-  if [[ -d "$PREFIX" ]]; then
-    rm -rf "$PREFIX"
-  fi
   mv "$STAGING" "$PREFIX"
-  STAGING=""  # moved
+  STAGING=""
+  SWITCHED=1
 
   esc_prefix="$(sed_escape "$PREFIX")"
-  sed -e "s|/opt/orca-tunnel|${esc_prefix}|g" "$UNIT_SRC" >"$UNIT_DST"
-  systemctl daemon-reload
-  systemctl restart "$SERVICE_NAME"
+  if ! sed -e "s|/opt/orca-tunnel|${esc_prefix}|g" "$UNIT_SRC" >"$UNIT_DST"; then
+    echo "error: failed to write unit ${UNIT_DST}" >&2
+    exit 1
+  fi
+  if ! systemctl daemon-reload; then
+    echo "error: systemctl daemon-reload failed" >&2
+    exit 1
+  fi
+  if ! systemctl restart "$SERVICE_NAME"; then
+    echo "error: systemctl restart ${SERVICE_NAME} failed" >&2
+    exit 1
+  fi
   sleep 1
-  if ! health_check "$HEALTH_BIND" "$HEALTH_PORT"; then
-    echo "error: /health check failed after upgrade" >&2
+  if ! health_check "$HEALTH_BIND" "$HEALTH_PORT" "$EXPECTED_VERSION"; then
+    echo "error: /health check failed after upgrade (ok/version)" >&2
     exit 1
   fi
 
-  trap - ERR
+  SWITCHED=0
+  trap - EXIT
+  cleanup_staging
   echo "done (upgrade)."
   exit 0
 fi

@@ -18,6 +18,7 @@ function baseState(overrides: Partial<BridgeState> = {}): BridgeState {
   return {
     status: 'stopped',
     hasToken: false,
+    configGen: 0,
     latencyMs: null,
     connectedAt: null,
     activeSessions: 0,

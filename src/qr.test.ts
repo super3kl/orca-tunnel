@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { compareVersions } from './protocol.ts'
 import {
   encodeQr,
   hasFinderPatterns,
@@ -116,4 +117,16 @@ test('QR L v28/v29 block tables encode beyond soft max when softMaxBytes raised'
     assert.ok(hasFinderPatterns(b.modules))
     assert.equal(readFormatBits(b.modules, 0), readFormatBits(b.modules, 1))
   }
+})
+
+test('R2 SemVer: reject empty ids / leading-zero prerelease; BigInt core compare', () => {
+  assert.equal(compareVersions('0.10.0', '0.3.0'), 1)
+  assert.equal(compareVersions('0.3.0-beta.1', '0.3.0'), -1)
+  assert.equal(compareVersions('0.3.0garbage', '0.3.0'), null)
+  assert.equal(compareVersions('1.0.0-01', '1.0.0-1'), null)
+  assert.equal(compareVersions('1.0.0-a..b', '1.0.0'), null)
+  assert.equal(compareVersions('1.0.0-.', '1.0.0'), null)
+  assert.equal(compareVersions('1.0.0+build..x', '1.0.0'), null)
+  assert.equal(compareVersions('9007199254740992.0.0', '9007199254740993.0.0'), -1)
+  assert.equal(compareVersions('1.0.0-9007199254740992', '1.0.0-9007199254740993'), -1)
 })

@@ -70,6 +70,7 @@ const savedServerId = atom('')
 const savedLocalOrcaPort = atom('6768')
 const savedAutoConnect = atom(false)
 const savedAllowInsecureLoopback = atom(false)
+const savedConfigGen = atom(0)
 const configuredLocale = atom<Locale | undefined>(undefined)
 
 const fleet = atom<FleetResult | null>(null)
@@ -137,8 +138,10 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
   const prevPort = read(savedLocalOrcaPort)
   const prevHasToken = read(hasToken)
   const prevLoopback = read(savedAllowInsecureLoopback)
+  const prevConfigGen = read(savedConfigGen)
   const nextLoopback = Boolean(state.config.allowInsecureLoopback)
   const nextPort = String(state.config.localOrcaPort)
+  const nextConfigGen = typeof state.configGen === 'number' ? state.configGen : prevConfigGen
   const fleetContextChanged =
     (prevHost !== '' && state.config.relayHost !== prevHost) ||
     state.hasToken !== prevHasToken ||
@@ -148,7 +151,8 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
     (prevServerId !== '' && state.config.serverId !== prevServerId) ||
     (prevPort !== '' && nextPort !== prevPort) ||
     state.hasToken !== prevHasToken ||
-    nextLoopback !== prevLoopback
+    nextLoopback !== prevLoopback ||
+    nextConfigGen !== prevConfigGen
 
   set(status, state.status)
   set(latencyMs, state.latencyMs)
@@ -165,6 +169,7 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
   set(savedLocalOrcaPort, nextPort)
   set(savedAutoConnect, state.config.autoConnect)
   set(savedAllowInsecureLoopback, nextLoopback)
+  set(savedConfigGen, nextConfigGen)
   set(configuredLocale, state.config.locale)
 
   if (fleetContextChanged) {
@@ -614,6 +619,7 @@ export default function Panel() {
                       .request('orcaTunnel.setToken', { token: tok })
                       .then((state) => {
                         if (panelSignal?.aborted) return
+                        invalidatePanelDiagnose()
                         applyStatus(state)
                         set(draftToken, '')
                         set(notice, t(currentLocale(), 'notice.tokenSaved'))
@@ -632,6 +638,7 @@ export default function Panel() {
                   onPress={() => {
                     void plugin.request('orcaTunnel.clearToken').then((state) => {
                       if (panelSignal?.aborted) return
+                      invalidatePanelDiagnose()
                       applyStatus(state)
                       set(draftToken, '')
                       set(selectedEndpoint, '')
@@ -780,6 +787,12 @@ function applyPairingSuccess(
   } else if (r.qrErrorCode) {
     set(pairingQrAsset, null)
     set(pairingQrError, r.qrErrorCode)
+    set(pairingQrRev, read(pairingQrRev) + 1)
+  } else {
+    // Desktop / runtime success: clear any prior mobile QR from the panel.
+    set(pairingQrAsset, null)
+    set(pairingQrError, null)
+    set(pairingQrRev, read(pairingQrRev) + 1)
   }
   set(
     notice,

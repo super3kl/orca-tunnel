@@ -106,6 +106,8 @@ export type BridgeState = {
   status: BridgeStatus
   config: RelayConfig
   hasToken: boolean
+  /** Non-sensitive generation bumped on saveConfig / setToken / clearToken. */
+  configGen: number
   latencyMs: number | null
   connectedAt: number | null
   activeSessions: number
@@ -403,28 +405,69 @@ export function assertHealthUrl(url: string, allowInsecureLoopback = false): str
 
 /**
  * Strict SemVer compare (-1/0/1). Returns null for invalid strings.
- * Prerelease < release; build metadata ignored; illegal suffixes → null.
+ * Rejects empty identifiers, numeric leading zeros, illegal build/prerelease.
+ * Numeric identifiers compared via BigInt (no IEEE precision collapse).
  */
 export function compareVersions(a: string, b: string): number | null {
-  const SEMVER =
-    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/
-  type Parsed = { core: number[]; pre: string[] | null }
+  const CORE = /^(0|[1-9]\d*)$/
+  const PRE_NUM = /^(0|[1-9]\d*)$/
+  const PRE_ALPHA = /^[0-9A-Za-z-]+$/
+  const BUILD_ID = /^[0-9A-Za-z-]+$/
+
+  type Parsed = { core: bigint[]; pre: string[] | null }
   const parse = (v: string): Parsed | null => {
-    const m = SEMVER.exec(v.trim())
-    if (!m) return null
-    const core = [Number(m[1]), Number(m[2]), Number(m[3])]
-    if (core.some((n) => !Number.isFinite(n))) return null
-    const pre = m[4] ? m[4].split('.') : null
+    const raw = v.trim()
+    if (!raw) return null
+    let main = raw
+    let build: string | undefined
+    const plus = raw.indexOf('+')
+    if (plus >= 0) {
+      build = raw.slice(plus + 1)
+      main = raw.slice(0, plus)
+      if (!build || build.split('.').some((id) => !id || !BUILD_ID.test(id))) return null
+    }
+    let preRaw: string | undefined
+    const dash = main.indexOf('-')
+    if (dash >= 0) {
+      preRaw = main.slice(dash + 1)
+      main = main.slice(0, dash)
+    }
+    const coreParts = main.split('.')
+    if (coreParts.length !== 3) return null
+    const core: bigint[] = []
+    for (const p of coreParts) {
+      if (!CORE.test(p)) return null
+      try {
+        core.push(BigInt(p))
+      } catch {
+        return null
+      }
+    }
+    let pre: string[] | null = null
+    if (preRaw != null) {
+      const ids = preRaw.split('.')
+      if (ids.length === 0 || ids.some((id) => !id)) return null
+      for (const id of ids) {
+        if (/^\d+$/.test(id)) {
+          if (!PRE_NUM.test(id)) return null
+        } else if (!PRE_ALPHA.test(id)) {
+          return null
+        }
+      }
+      pre = ids
+    }
     return { core, pre }
   }
+
+  const cmpBig = (x: bigint, y: bigint): number => (x < y ? -1 : x > y ? 1 : 0)
+
   const pa = parse(a)
   const pb = parse(b)
   if (!pa || !pb) return null
   for (let i = 0; i < 3; i++) {
-    if (pa.core[i] < pb.core[i]) return -1
-    if (pa.core[i] > pb.core[i]) return 1
+    const c = cmpBig(pa.core[i], pb.core[i])
+    if (c !== 0) return c
   }
-  // SemVer: no prerelease > any prerelease
   if (pa.pre == null && pb.pre == null) return 0
   if (pa.pre == null) return 1
   if (pb.pre == null) return -1
@@ -434,15 +477,15 @@ export function compareVersions(a: string, b: string): number | null {
     const y = pb.pre[i]
     if (x == null) return -1
     if (y == null) return 1
-    const nx = /^[0-9]+$/.test(x) ? Number(x) : null
-    const ny = /^[0-9]+$/.test(y) ? Number(y) : null
-    if (nx != null && ny != null) {
-      if (nx < ny) return -1
-      if (nx > ny) return 1
+    const xNum = /^\d+$/.test(x)
+    const yNum = /^\d+$/.test(y)
+    if (xNum && yNum) {
+      const c = cmpBig(BigInt(x), BigInt(y))
+      if (c !== 0) return c
       continue
     }
-    if (nx != null) return -1
-    if (ny != null) return 1
+    if (xNum) return -1
+    if (yNum) return 1
     if (x < y) return -1
     if (x > y) return 1
   }

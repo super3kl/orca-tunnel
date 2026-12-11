@@ -545,6 +545,7 @@ export class BridgeClient {
       status: this.status,
       config: { ...this.config },
       hasToken: this.token.length > 0,
+      configGen: 0,
       latencyMs: this.latencyMs,
       connectedAt: this.connectedAt,
       activeSessions: this.sessions.size,
