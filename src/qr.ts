@@ -66,8 +66,8 @@ const EC_L: number[][] = [
   [26, 8, 106, 4, 107],
   [28, 10, 114, 2, 115],
   [30, 8, 122, 4, 123],
-  [30, 3, 117, 13, 118],
-  [30, 7, 116, 5, 117],
+  [30, 3, 117, 10, 118],
+  [30, 7, 116, 7, 117],
   [30, 5, 115, 10, 116],
   [30, 13, 115, 3, 116],
   [30, 17, 115],
@@ -354,47 +354,72 @@ function formatBits(ecc: QrEcc, mask: number): number {
   return ((data << 10) | rem) ^ 0b101010000010010
 }
 
+/** ISO format-info coords for bit b (0 = LSB). Each entry is [x, y]. */
+function formatCopyCoords(n: number, copy: 0 | 1): Array<[number, number]> {
+  if (copy === 0) {
+    // Near top-left finder (nayuki / ISO Figure 25)
+    return [
+      [8, 0],
+      [8, 1],
+      [8, 2],
+      [8, 3],
+      [8, 4],
+      [8, 5],
+      [8, 7],
+      [8, 8],
+      [7, 8],
+      [5, 8],
+      [4, 8],
+      [3, 8],
+      [2, 8],
+      [1, 8],
+      [0, 8]
+    ]
+  }
+  return [
+    [n - 1, 8],
+    [n - 2, 8],
+    [n - 3, 8],
+    [n - 4, 8],
+    [n - 5, 8],
+    [n - 6, 8],
+    [n - 7, 8],
+    [n - 8, 8],
+    [8, n - 7],
+    [8, n - 6],
+    [8, n - 5],
+    [8, n - 4],
+    [8, n - 3],
+    [8, n - 2],
+    [8, n - 1]
+  ]
+}
+
 function drawFormat(mod: Cell[][], ecc: QrEcc, mask: number): void {
   const bits = formatBits(ecc, mask)
   const n = mod.length
-  const positionsHor = [0, 1, 2, 3, 4, 5, 7, 8, n - 8, n - 7, n - 6, n - 5, n - 4, n - 3, n - 2, n - 1]
-  // ISO places 15 bits; map carefully:
-  const coords: Array<[number, number]> = []
-  // around top-left finder — horizontal then vertical (standard zigzag)
-  for (let i = 0; i <= 5; i++) coords.push([i, 8])
-  coords.push([7, 8], [8, 8], [8, 7])
-  for (let i = 5; i >= 0; i--) coords.push([8, i])
-  // secondary copy
-  for (let i = 0; i <= 6; i++) coords.push([8, n - 1 - i])
-  for (let i = n - 8; i < n; i++) coords.push([i, 8])
+  const copy1 = formatCopyCoords(n, 0)
+  const copy2 = formatCopyCoords(n, 1)
+  for (let b = 0; b < 15; b++) {
+    const dark = ((bits >>> b) & 1) === 1
+    const [x1, y1] = copy1[b]
+    const [x2, y2] = copy2[b]
+    mod[y1][x1] = dark
+    mod[y2][x2] = dark
+  }
+  mod[n - 8][8] = true // dark module
+}
 
-  // Use the well-known dual placement instead of the long list above
-  void positionsHor
-  void coords
-
-  for (let i = 0; i < 15; i++) {
-    const bit = ((bits >>> (14 - i)) & 1) === 1
-    // horizontal
-    if (i < 6) mod[8][i] = bit
-    else if (i < 8) mod[8][i + 1] = bit
-    else mod[8][n - 15 + i] = bit
-    // vertical
-    if (i < 8) mod[n - 1 - i][8] = bit
-    else if (i === 8) mod[8 - (i - 7)][8] = bit // mod[7][8]
-    else mod[14 - i][8] = bit
+/** Read the 15-bit format info from one ISO copy (0 = near TL finder, 1 = secondary). */
+export function readFormatBits(modules: boolean[][], copy: 0 | 1): number {
+  const n = modules.length
+  const coords = formatCopyCoords(n, copy)
+  let bits = 0
+  for (let b = 0; b < 15; b++) {
+    const [x, y] = coords[b]
+    if (modules[y][x]) bits |= 1 << b
   }
-  // Fix vertical mapping explicitly (ISO Figure 25):
-  const vert = [n - 1, n - 2, n - 3, n - 4, n - 5, n - 6, n - 7, n - 8, 7, 5, 4, 3, 2, 1, 0]
-  for (let i = 0; i < 15; i++) {
-    const bit = ((bits >>> (14 - i)) & 1) === 1
-    mod[vert[i]][8] = bit
-  }
-  const hor = [0, 1, 2, 3, 4, 5, 7, 8, n - 8, n - 7, n - 6, n - 5, n - 4, n - 3, n - 2]
-  for (let i = 0; i < 15; i++) {
-    const bit = ((bits >>> (14 - i)) & 1) === 1
-    mod[8][hor[i]] = bit
-  }
-  mod[n - 8][8] = true
+  return bits
 }
 
 function versionBits(version: number): number {

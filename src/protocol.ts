@@ -70,6 +70,8 @@ export type DiagnoseResult = {
   checkedAt: number
   items: DiagnoseItem[]
   pluginVersion: string
+  /** True when the request was superseded by a newer diagnose / config change. */
+  stale?: boolean
 }
 
 export type FleetSnapshot = {
@@ -399,19 +401,50 @@ export function assertHealthUrl(url: string, allowInsecureLoopback = false): str
   return parsed.toString()
 }
 
-/** Compare dotted plugin/server versions; returns -1/0/1; non-semver → null. */
+/**
+ * Strict SemVer compare (-1/0/1). Returns null for invalid strings.
+ * Prerelease < release; build metadata ignored; illegal suffixes → null.
+ */
 export function compareVersions(a: string, b: string): number | null {
-  const parse = (v: string): number[] | null => {
-    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v.trim())
+  const SEMVER =
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/
+  type Parsed = { core: number[]; pre: string[] | null }
+  const parse = (v: string): Parsed | null => {
+    const m = SEMVER.exec(v.trim())
     if (!m) return null
-    return [Number(m[1]), Number(m[2]), Number(m[3])]
+    const core = [Number(m[1]), Number(m[2]), Number(m[3])]
+    if (core.some((n) => !Number.isFinite(n))) return null
+    const pre = m[4] ? m[4].split('.') : null
+    return { core, pre }
   }
   const pa = parse(a)
   const pb = parse(b)
   if (!pa || !pb) return null
   for (let i = 0; i < 3; i++) {
-    if (pa[i] < pb[i]) return -1
-    if (pa[i] > pb[i]) return 1
+    if (pa.core[i] < pb.core[i]) return -1
+    if (pa.core[i] > pb.core[i]) return 1
+  }
+  // SemVer: no prerelease > any prerelease
+  if (pa.pre == null && pb.pre == null) return 0
+  if (pa.pre == null) return 1
+  if (pb.pre == null) return -1
+  const n = Math.max(pa.pre.length, pb.pre.length)
+  for (let i = 0; i < n; i++) {
+    const x = pa.pre[i]
+    const y = pb.pre[i]
+    if (x == null) return -1
+    if (y == null) return 1
+    const nx = /^[0-9]+$/.test(x) ? Number(x) : null
+    const ny = /^[0-9]+$/.test(y) ? Number(y) : null
+    if (nx != null && ny != null) {
+      if (nx < ny) return -1
+      if (nx > ny) return 1
+      continue
+    }
+    if (nx != null) return -1
+    if (ny != null) return 1
+    if (x < y) return -1
+    if (x > y) return 1
   }
   return 0
 }

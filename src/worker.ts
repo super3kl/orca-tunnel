@@ -2,7 +2,6 @@
  * Orca trusted-worker entry: secrets, storage, settings, status bar, commands, RPCs.
  */
 import { execFile } from 'node:child_process'
-import { mkdir, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -52,10 +51,39 @@ import { validateServerId, validateToken } from './wire.mjs'
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const QR_ASSET_REL = 'assets/qr-latest.svg'
 const QR_ASSET_ABS = join(PLUGIN_ROOT, QR_ASSET_REL)
+let qrWriteGen = 0
 
-async function prepareQrAsset(text: string): Promise<import('./protocol.ts').PrepareQrResult> {
+async function clearQrAsset(): Promise<void> {
+  const { unlink } = await import('node:fs/promises')
+  try {
+    await unlink(QR_ASSET_ABS)
+  } catch {
+    // absent is fine
+  }
+}
+
+/**
+ * Secure QR asset write: 0700 dir, exclusive temp (0600, wx/O_EXCL), atomic replace.
+ * Encode failure clears any prior asset. Write failure soft-fails (ok:false) so
+ * generatePairing can still return the pairing URL.
+ */
+async function prepareQrAsset(
+  text: string,
+  opts?: { write?: boolean; gen?: number }
+): Promise<import('./protocol.ts').PrepareQrResult> {
+  const fs = await import('node:fs')
+  const fsp = await import('node:fs/promises')
+  const path = await import('node:path')
   const encoded = encodeQr(typeof text === 'string' ? text : '')
+  const unlinkQuiet = async () => {
+    try {
+      await fsp.unlink(QR_ASSET_ABS)
+    } catch {
+      // absent is fine
+    }
+  }
   if (!encoded.ok) {
+    await unlinkQuiet()
     return {
       ok: false,
       errorCode: encoded.errorCode,
@@ -63,13 +91,68 @@ async function prepareQrAsset(text: string): Promise<import('./protocol.ts').Pre
       inputBytes: encoded.inputBytes
     }
   }
-  await mkdir(dirname(QR_ASSET_ABS), { recursive: true })
-  await writeFile(QR_ASSET_ABS, encoded.svg, 'utf8')
-  return {
-    ok: true,
-    src: QR_ASSET_REL,
-    version: encoded.version,
-    size: encoded.size
+  if (opts?.write === false) {
+    await unlinkQuiet()
+    return {
+      ok: true,
+      src: QR_ASSET_REL,
+      version: encoded.version,
+      size: encoded.size
+    }
+  }
+  const currentGen = typeof qrWriteGen === 'number' ? qrWriteGen : 0
+  const gen = opts?.gen ?? currentGen
+  const dir = path.dirname(QR_ASSET_ABS)
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try {
+      fs.chmodSync(dir, 0o700)
+    } catch {
+      // ignore
+    }
+    const tmp = path.join(dir, `.qr-${process.pid}-${Date.now()}.svg.tmp`)
+    let fd: number | null = null
+    try {
+      fd = fs.openSync(tmp, 'wx', 0o600)
+      fs.writeFileSync(fd, encoded.svg, 'utf8')
+      fs.closeSync(fd)
+      fd = null
+      await unlinkQuiet()
+      fs.renameSync(tmp, QR_ASSET_ABS)
+      try {
+        fs.chmodSync(QR_ASSET_ABS, 0o600)
+      } catch {
+        // ignore
+      }
+    } catch (err) {
+      if (fd != null) {
+        try {
+          fs.closeSync(fd)
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        fs.unlinkSync(tmp)
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+    if (typeof qrWriteGen === 'number' && gen !== qrWriteGen) {
+      await unlinkQuiet()
+      return { ok: false, errorCode: 'qr.errEmpty' }
+    }
+    return {
+      ok: true,
+      src: QR_ASSET_REL,
+      version: encoded.version,
+      size: encoded.size
+    }
+  } catch {
+    // Soft-fail (EACCES / read-only install dir): keep pairing URL usable
+    await unlinkQuiet()
+    return { ok: false, errorCode: 'qr.errEmpty' }
   }
 }
 
@@ -130,8 +213,29 @@ function invalidateFleetState(): void {
   fleetReqSeq++
   lastFleet = null
   abortActiveFleetRequests()
+  diagnoseConfigGen++
   diagnoseReqSeq++
   abortActiveDiagnoseRequests()
+}
+
+function diagnoseConfigSnapshot(): {
+  relayHost: string
+  serverId: string
+  localOrcaPort: number
+  allowInsecureLoopback: boolean
+  token: string
+  activationGen: number
+  configGen: number
+} {
+  return {
+    relayHost: config.relayHost,
+    serverId: config.serverId,
+    localOrcaPort: config.localOrcaPort,
+    allowInsecureLoopback: Boolean(config.allowInsecureLoopback),
+    token,
+    activationGen,
+    configGen: diagnoseConfigGen
+  }
 }
 
 /** Inject CLI / test doubles before `activate` / `mountWorker`. Cleared by `deactivate`. */
@@ -465,6 +569,7 @@ function parseFleetPayload(
 const DIAGNOSE_TIMEOUT_MS = 8_000
 const DIAGNOSE_MAX_BODY_BYTES = 64 * 1024
 let diagnoseReqSeq = 0
+let diagnoseConfigGen = 0
 const activeDiagnoseControllers = new Set<AbortController>()
 
 function abortActiveDiagnoseRequests(): void {
@@ -506,18 +611,48 @@ async function probeLocalOrcaPort(port: number): Promise<{ ok: boolean; detail?:
   })
 }
 
+function staleDiagnoseResult(checkedAt: number, items: DiagnoseItem[] = []): DiagnoseResult {
+  return {
+    ok: false,
+    checkedAt,
+    items,
+    pluginVersion: PLUGIN_VERSION,
+    stale: true
+  }
+}
+
 async function runDiagnose(gen: number): Promise<DiagnoseResult> {
   const reqSeq = ++diagnoseReqSeq
   abortActiveDiagnoseRequests()
   const checkedAt = Date.now()
-  const snapshotConfig = { ...config }
-  const snapshotToken = token
+  const snap = diagnoseConfigSnapshot()
+  const snapshotConfig = {
+    relayHost: snap.relayHost,
+    serverId: snap.serverId,
+    localOrcaPort: snap.localOrcaPort,
+    allowInsecureLoopback: snap.allowInsecureLoopback,
+    locale: config.locale,
+    autoConnect: config.autoConnect,
+    heartbeatIntervalMs: config.heartbeatIntervalMs,
+    localOrcaPath: config.localOrcaPath
+  }
+  const snapshotToken = snap.token
   const items: DiagnoseItem[] = []
 
   const isCurrent = (): boolean =>
-    !disposed && gen === activationGen && reqSeq === diagnoseReqSeq
+    !disposed &&
+    gen === activationGen &&
+    reqSeq === diagnoseReqSeq &&
+    snap.configGen === diagnoseConfigGen &&
+    snap.activationGen === activationGen &&
+    snap.relayHost === config.relayHost &&
+    snap.serverId === config.serverId &&
+    snap.localOrcaPort === config.localOrcaPort &&
+    snap.allowInsecureLoopback === Boolean(config.allowInsecureLoopback) &&
+    snap.token === token
 
   // 1) config
+  if (!isCurrent()) return staleDiagnoseResult(checkedAt)
   if (!snapshotConfig.relayHost || !snapshotConfig.serverId || !snapshotToken) {
     items.push({
       id: 'config',
@@ -541,7 +676,6 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
           messageCode: 'diagnose.configInsecureIgnored'
         })
       } else {
-        // Non-loopback always uses https/wss via URL builders — config is complete.
         void loopback
         items.push({
           id: 'config',
@@ -556,6 +690,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
   let remoteVersion: string | undefined
 
   // 2) health
+  if (!isCurrent()) return staleDiagnoseResult(checkedAt, items)
   if (!configOk || !snapshotConfig.relayHost) {
     items.push({
       id: 'health',
@@ -585,7 +720,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
       const latencyMs = Date.now() - started
       if (!isCurrent()) {
         await disposeResponseAndAbort(res, controller)
-        return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+        return staleDiagnoseResult(checkedAt, items)
       }
       if (res.status >= 300 && res.status < 400) {
         await disposeResponseAndAbort(res, controller)
@@ -612,6 +747,9 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
           controller,
           isCurrent
         )
+        if (!isCurrent()) {
+          return staleDiagnoseResult(checkedAt, items)
+        }
         if (!bodyRead.ok) {
           items.push({
             id: 'health',
@@ -664,7 +802,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
         controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')
       await disposeResponseAndAbort(resRef, controller)
       if (!isCurrent()) {
-        return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+        return staleDiagnoseResult(checkedAt, items)
       }
       const raw = err instanceof Error ? err.message : String(err)
       const detail = redactSecrets(raw, [snapshotToken]).replace(/\s+/g, ' ').trim()
@@ -681,6 +819,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
   }
 
   // 3) auth (/api/servers)
+  if (!isCurrent()) return staleDiagnoseResult(checkedAt, items)
   if (!configOk || !snapshotToken || !snapshotConfig.relayHost) {
     items.push({
       id: 'auth',
@@ -711,7 +850,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
       resRef = res
       await disposeResponseAndAbort(res, controller)
       if (!isCurrent()) {
-        return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+        return staleDiagnoseResult(checkedAt, items)
       }
       if (res.status === 200) {
         items.push({ id: 'auth', status: 'ok', messageCode: 'diagnose.authOk' })
@@ -749,7 +888,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
         controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')
       await disposeResponseAndAbort(resRef, controller)
       if (!isCurrent()) {
-        return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+        return staleDiagnoseResult(checkedAt, items)
       }
       const raw = err instanceof Error ? err.message : String(err)
       const detail = redactSecrets(raw, [snapshotToken]).replace(/\s+/g, ' ').trim()
@@ -766,6 +905,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
   }
 
   // 4) localOrca TCP probe
+  if (!isCurrent()) return staleDiagnoseResult(checkedAt, items)
   const port = snapshotConfig.localOrcaPort
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     items.push({
@@ -776,7 +916,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
   } else {
     const probe = await probeLocalOrcaPort(port)
     if (!isCurrent()) {
-      return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+      return staleDiagnoseResult(checkedAt, items)
     }
     if (probe.ok) {
       items.push({
@@ -796,6 +936,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
     }
   }
 
+  if (!isCurrent()) return staleDiagnoseResult(checkedAt, items)
   const ok = items.every((it) => it.status === 'ok' || it.status === 'skip' || it.status === 'warn')
   void remoteVersion
   return { ok, checkedAt, items, pluginVersion: PLUGIN_VERSION }
@@ -1246,12 +1387,18 @@ export default async function activate(
   orca.panels.handle('orcaTunnel.getState', async () => currentState())
 
   orca.panels.handle('orcaTunnel.saveConfig', async (input) => {
-    const prevHost = config.relayHost
-    const prevLoopback = Boolean(config.allowInsecureLoopback)
+    const prev = {
+      relayHost: config.relayHost,
+      serverId: config.serverId,
+      localOrcaPort: config.localOrcaPort,
+      allowInsecureLoopback: Boolean(config.allowInsecureLoopback)
+    }
     config = normalizeConfig({ ...config, ...(input ?? {}) }, config.serverId)
     if (
-      config.relayHost !== prevHost ||
-      Boolean(config.allowInsecureLoopback) !== prevLoopback
+      config.relayHost !== prev.relayHost ||
+      config.serverId !== prev.serverId ||
+      config.localOrcaPort !== prev.localOrcaPort ||
+      Boolean(config.allowInsecureLoopback) !== prev.allowInsecureLoopback
     ) {
       invalidateFleetState()
     }
@@ -1278,6 +1425,8 @@ export default async function activate(
   orca.panels.handle('orcaTunnel.clearToken', async () => {
     token = ''
     invalidateFleetState()
+    qrWriteGen++
+    await clearQrAsset()
     await orca.secrets.delete(SECRET_KEYS.token)
     ensureBridge().setToken('')
     return publish(currentState())
@@ -1315,10 +1464,19 @@ export default async function activate(
         errorCode: 'worker.configureFirst' as const
       }
     }
+    const writeGen = ++qrWriteGen
     try {
       const pairingUrl = await runOrcaPair(platform)
+      if (writeGen !== qrWriteGen) {
+        return {
+          ok: false as const,
+          error: t(locale, 'pairing.errCliFailed'),
+          errorCode: 'pairing.errCliFailed' as const
+        }
+      }
       const rewritten = rewritePairingEndpoint(pairingUrl, config.relayHost, config.serverId)
       if (!rewritten.ok) {
+        await clearQrAsset()
         return {
           ok: false as const,
           error:
@@ -1334,16 +1492,35 @@ export default async function activate(
           ...(rewritten.errorDetail ? { errorDetail: rewritten.errorDetail } : {})
         }
       }
-      const qr = await prepareQrAsset(rewritten.pairingUrl)
+      // Mobile pairing writes a QR asset; desktop clears any prior credential file.
+      const qr = await prepareQrAsset(rewritten.pairingUrl, {
+        write: platform === 'mobile',
+        gen: writeGen
+      })
+      if (platform !== 'mobile') {
+        return {
+          ok: true as const,
+          pairingUrl: rewritten.pairingUrl,
+          endpoint: rewritten.endpoint
+        }
+      }
+      if (qr.ok) {
+        return {
+          ok: true as const,
+          pairingUrl: rewritten.pairingUrl,
+          endpoint: rewritten.endpoint,
+          qrAsset: qr.src,
+          qrVersion: qr.version
+        }
+      }
       return {
         ok: true as const,
         pairingUrl: rewritten.pairingUrl,
         endpoint: rewritten.endpoint,
-        ...(qr.ok
-          ? { qrAsset: qr.src, qrVersion: qr.version }
-          : { qrErrorCode: qr.errorCode })
+        qrErrorCode: qr.errorCode
       }
     } catch (err) {
+      await clearQrAsset()
       const detail = redactSecrets(err instanceof Error ? err.message : String(err), [token])
         .replace(/\s+/g, ' ')
         .trim()
@@ -1367,8 +1544,10 @@ export default async function activate(
         errorCode: 'worker.configureFirst' as const
       }
     }
+    const writeGen = ++qrWriteGen
     const rewritten = rewritePairingEndpoint(pairing, config.relayHost, config.serverId)
     if (!rewritten.ok) {
+      await clearQrAsset()
       return {
         ok: false as const,
         error:
@@ -1384,14 +1563,22 @@ export default async function activate(
         ...(rewritten.errorDetail ? { errorDetail: rewritten.errorDetail } : {})
       }
     }
-    const qr = await prepareQrAsset(rewritten.pairingUrl)
+    // Manual rewrite is treated as mobile QR flow (user may want to scan).
+    const qr = await prepareQrAsset(rewritten.pairingUrl, { write: true, gen: writeGen })
+    if (qr.ok) {
+      return {
+        ok: true as const,
+        pairingUrl: rewritten.pairingUrl,
+        endpoint: rewritten.endpoint,
+        qrAsset: qr.src,
+        qrVersion: qr.version
+      }
+    }
     return {
       ok: true as const,
       pairingUrl: rewritten.pairingUrl,
       endpoint: rewritten.endpoint,
-      ...(qr.ok
-        ? { qrAsset: qr.src, qrVersion: qr.version }
-        : { qrErrorCode: qr.errorCode })
+      qrErrorCode: qr.errorCode
     }
   })
 
@@ -1428,7 +1615,9 @@ export default async function activate(
 export async function deactivate(): Promise<void> {
   disposed = true
   activationGen++
+  qrWriteGen++
   invalidateFleetState()
+  await clearQrAsset()
   if (bridge) {
     await bridge.dispose()
     bridge = null

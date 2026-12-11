@@ -83,8 +83,10 @@ orca.example.com {
 # 目录 / GitHub 正式安装
 orca plugin install super3kl/orca-tunnel
 
-# 后续原生更新
-orca plugin update
+# 后续原生更新（使用已安装的 plugin key；目录安装一般为 publisher.package）
+orca plugin update super3kl.orca-tunnel
+# 本地 / 其他 publisher 的 key 形如 local.orca-tunnel 或 <publisher>.orca-tunnel。
+# `orca plugin update --all` 会更新本机全部已安装插件（不只本插件）。
 ```
 
 在 **Orca Tunnel** 面板中：填写 **Relay host**（如 `orca.example.com`）、**Server ID**（每机唯一）、保存 Bearer token，然后点 **Connect**。可用 **Generate Desktop / Mobile**、扫描 QR，或将 `orca://pair?code=…` 粘贴到改写配对。随时切换 **EN / 中文**；点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.0`），并验证 `GET /api/servers` 鉴权。

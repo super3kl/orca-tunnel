@@ -83,8 +83,10 @@ Or use Docker Compose under `deploy/vps/` (`ORCA_TUNNEL_TOKEN` required; optiona
 # Catalog / GitHub install
 orca plugin install super3kl/orca-tunnel
 
-# Later updates
-orca plugin update
+# Later updates (use your installed plugin key; publisher.package for catalog installs)
+orca plugin update super3kl.orca-tunnel
+# Local / alternate publisher keys look like local.orca-tunnel or <publisher>.orca-tunnel.
+# `orca plugin update --all` refreshes every installed plugin (not just this one).
 ```
 
 In the **Orca Tunnel** panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the Bearer token, then **Connect**. Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link into rewrite pairing. Toggle **EN / 中文** anytime; run **Diagnose** to compare remote `/health` version against the plugin (`0.3.0`) and verify `GET /api/servers` auth.

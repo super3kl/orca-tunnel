@@ -67,6 +67,8 @@ const notice = atom<string | null>(null)
 
 const savedRelayHost = atom('')
 const savedServerId = atom('')
+const savedLocalOrcaPort = atom('6768')
+const savedAutoConnect = atom(false)
 const savedAllowInsecureLoopback = atom(false)
 const configuredLocale = atom<Locale | undefined>(undefined)
 
@@ -87,6 +89,9 @@ const pairingQrError = atom<MessageKey | null>(null)
 const pairingQrRev = atom(0)
 const pairingManualOpen = atom(false)
 const settingsExpanded = atom(true)
+/** Once true, status broadcasts must not auto-collapse an expanded settings section. */
+let settingsUserExpanded = false
+let sawConnected = false
 
 const diagnoseLoading = atom(false)
 const diagnoseResult = atom<DiagnoseResult | null>(null)
@@ -96,6 +101,7 @@ let fleetRequestSeq = 0
 let fleetContextGen = 0
 let fleetAutoTimer: ReturnType<typeof setInterval> | null = null
 let diagnoseRequestSeq = 0
+let diagnoseContextGen = 0
 
 function currentLocale(): Locale {
   return resolveLocale(read(configuredLocale), env.locale)
@@ -105,15 +111,17 @@ function draftsDirty(): boolean {
   return (
     read(draftRelayHost).trim() !== read(savedRelayHost).trim() ||
     read(draftServerId).trim() !== read(savedServerId).trim() ||
+    read(draftLocalOrcaPort).trim() !== read(savedLocalOrcaPort).trim() ||
+    read(draftAutoConnect) !== read(savedAutoConnect) ||
     read(draftToken).trim().length > 0
   )
 }
 
-function invalidatePanelFleetContext(): void {
-  fleetContextGen++
-  fleetRequestSeq++
-  set(fleetLoading, false)
-  set(fleet, null)
+function invalidatePanelDiagnose(): void {
+  diagnoseContextGen++
+  diagnoseRequestSeq++
+  set(diagnoseLoading, false)
+  set(diagnoseResult, null)
 }
 
 function clearFleetAutoTimer(): void {
@@ -123,13 +131,22 @@ function clearFleetAutoTimer(): void {
   }
 }
 
-function applyStatus(state: BridgeState): void {
+function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }): void {
   const prevHost = read(savedRelayHost)
+  const prevServerId = read(savedServerId)
+  const prevPort = read(savedLocalOrcaPort)
   const prevHasToken = read(hasToken)
   const prevLoopback = read(savedAllowInsecureLoopback)
   const nextLoopback = Boolean(state.config.allowInsecureLoopback)
+  const nextPort = String(state.config.localOrcaPort)
   const fleetContextChanged =
     (prevHost !== '' && state.config.relayHost !== prevHost) ||
+    state.hasToken !== prevHasToken ||
+    nextLoopback !== prevLoopback
+  const diagnoseContextChanged =
+    (prevHost !== '' && state.config.relayHost !== prevHost) ||
+    (prevServerId !== '' && state.config.serverId !== prevServerId) ||
+    (prevPort !== '' && nextPort !== prevPort) ||
     state.hasToken !== prevHasToken ||
     nextLoopback !== prevLoopback
 
@@ -145,6 +162,8 @@ function applyStatus(state: BridgeState): void {
   set(clientEndpoint, state.clientEndpoint)
   set(savedRelayHost, state.config.relayHost)
   set(savedServerId, state.config.serverId)
+  set(savedLocalOrcaPort, nextPort)
+  set(savedAutoConnect, state.config.autoConnect)
   set(savedAllowInsecureLoopback, nextLoopback)
   set(configuredLocale, state.config.locale)
 
@@ -152,6 +171,14 @@ function applyStatus(state: BridgeState): void {
     fleetContextGen++
     fleetRequestSeq++
     set(fleetLoading, false)
+    // Rebuild auto-refresh timer against the new context if still enabled
+    if (read(fleetAutoRefresh) && !panelSignal?.aborted) {
+      syncFleetAutoRefresh(true)
+    }
+  }
+
+  if (diagnoseContextChanged) {
+    invalidatePanelDiagnose()
   }
 
   if (state.fleet != null) {
@@ -175,11 +202,18 @@ function applyStatus(state: BridgeState): void {
       .join('\n')
   )
 
-  // Collapse config when connected with no draft; expand otherwise
-  if (state.status === 'connected' && !draftsDirty()) {
-    set(settingsExpanded, false)
-  } else if (state.status !== 'connected') {
+  // Collapse only on first transition into connected, or after an explicit save.
+  // Never fold on heartbeat. Unsaved drafts still keep the form visible via showSettings.
+  if (state.status !== 'connected') {
+    sawConnected = false
+    settingsUserExpanded = false
     set(settingsExpanded, true)
+  } else if (opts?.collapseSettings || (!sawConnected && !settingsUserExpanded)) {
+    sawConnected = true
+    settingsUserExpanded = false
+    set(settingsExpanded, false)
+  } else {
+    sawConnected = true
   }
 }
 
@@ -188,6 +222,8 @@ function syncDraftsFromConfig(config: RelayConfig): void {
   set(draftServerId, config.serverId)
   set(draftLocalOrcaPort, String(config.localOrcaPort))
   set(draftAutoConnect, config.autoConnect)
+  set(savedLocalOrcaPort, String(config.localOrcaPort))
+  set(savedAutoConnect, config.autoConnect)
 }
 
 function statusTone(s: BridgeStatus): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
@@ -235,13 +271,30 @@ async function refreshFleet(opts?: { force?: boolean }): Promise<void> {
 
 async function runDiagnose(): Promise<void> {
   const seq = ++diagnoseRequestSeq
+  const ctxGen = diagnoseContextGen
   set(diagnoseLoading, true)
   try {
     const result = await plugin.request('orcaTunnel.diagnose')
-    if (panelSignal?.aborted || seq !== diagnoseRequestSeq) return
+    if (
+      panelSignal?.aborted ||
+      seq !== diagnoseRequestSeq ||
+      ctxGen !== diagnoseContextGen
+    ) {
+      return
+    }
+    if (result.stale) {
+      set(diagnoseResult, null)
+      return
+    }
     set(diagnoseResult, result)
   } catch (err) {
-    if (panelSignal?.aborted || seq !== diagnoseRequestSeq) return
+    if (
+      panelSignal?.aborted ||
+      seq !== diagnoseRequestSeq ||
+      ctxGen !== diagnoseContextGen
+    ) {
+      return
+    }
     set(notice, err instanceof Error ? err.message : String(err))
   } finally {
     if (!panelSignal?.aborted && seq === diagnoseRequestSeq) {
@@ -270,7 +323,8 @@ async function saveConfig(): Promise<void> {
     autoConnect: read(draftAutoConnect)
   })
   if (panelSignal?.aborted) return
-  applyStatus(state)
+  settingsUserExpanded = false
+  applyStatus(state, { collapseSettings: true })
   syncDraftsFromConfig(state.config)
   set(notice, t(currentLocale(), 'notice.settingsSaved'))
   if (state.hasToken && state.config.relayHost) {
@@ -304,9 +358,8 @@ function resetDrafts(): void {
 function syncFleetAutoRefresh(enabled: boolean): void {
   clearFleetAutoTimer()
   if (!enabled || panelSignal?.aborted) return
-  const ctxGen = fleetContextGen
   fleetAutoTimer = setInterval(() => {
-    if (panelSignal?.aborted || ctxGen !== fleetContextGen) {
+    if (panelSignal?.aborted || !read(fleetAutoRefresh)) {
       clearFleetAutoTimer()
       return
     }
@@ -320,6 +373,9 @@ export function setup(ctx: PanelContext): () => void {
   fleetRequestSeq = 0
   fleetContextGen = 0
   diagnoseRequestSeq = 0
+  diagnoseContextGen = 0
+  settingsUserExpanded = false
+  sawConnected = false
   clearFleetAutoTimer()
   ctx.subscriptions.push(
     plugin.on('orcaTunnel.state', (payload) => {
@@ -340,12 +396,17 @@ export function setup(ctx: PanelContext): () => void {
     set(loading, false)
     set(notice, err instanceof Error ? err.message : String(err))
   })
+  // Restore auto-refresh timer if the switch was left on across remounts of this module
+  if (read(fleetAutoRefresh)) {
+    syncFleetAutoRefresh(true)
+  }
   return () => {
     if (panelSignal === ctx.signal) {
       panelSignal = null
       fleetRequestSeq++
       fleetContextGen++
       diagnoseRequestSeq++
+      diagnoseContextGen++
       clearFleetAutoTimer()
     }
   }
@@ -464,14 +525,28 @@ export default function Panel() {
               <Text size="xs" muted>
                 {t(locale, 'settings.compactHint')}
               </Text>
-              <Button size="sm" variant="outline" onPress={() => set(settingsExpanded, true)}>
+              <Button
+                size="sm"
+                variant="outline"
+                onPress={() => {
+                  settingsUserExpanded = true
+                  set(settingsExpanded, true)
+                }}
+              >
                 {t(locale, 'settings.editConfig')}
               </Button>
             </Stack>
           ) : (
             <Stack gap="sm">
               {st === 'connected' && !draftsDirty() ? (
-                <Button size="sm" variant="ghost" onPress={() => set(settingsExpanded, false)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onPress={() => {
+                    settingsUserExpanded = false
+                    set(settingsExpanded, false)
+                  }}
+                >
                   {t(locale, 'settings.hideConfig')}
                 </Button>
               ) : null}
@@ -539,7 +614,6 @@ export default function Panel() {
                       .request('orcaTunnel.setToken', { token: tok })
                       .then((state) => {
                         if (panelSignal?.aborted) return
-                        invalidatePanelFleetContext()
                         applyStatus(state)
                         set(draftToken, '')
                         set(notice, t(currentLocale(), 'notice.tokenSaved'))
@@ -558,7 +632,6 @@ export default function Panel() {
                   onPress={() => {
                     void plugin.request('orcaTunnel.clearToken').then((state) => {
                       if (panelSignal?.aborted) return
-                      invalidatePanelFleetContext()
                       applyStatus(state)
                       set(draftToken, '')
                       set(selectedEndpoint, '')
@@ -659,7 +732,18 @@ function DiagnoseCard({ locale }: { locale: Locale }) {
                     <Text size="sm" weight="semibold">
                       {t(locale, titleKey)}
                     </Text>
-                    <Badge tone={diagnoseTone(item.status)}>{item.status}</Badge>
+                    <Badge tone={diagnoseTone(item.status)}>
+                      {t(
+                        locale,
+                        item.status === 'ok'
+                          ? 'diagnose.status.ok'
+                          : item.status === 'warn'
+                            ? 'diagnose.status.warn'
+                            : item.status === 'fail'
+                              ? 'diagnose.status.fail'
+                              : 'diagnose.status.skip'
+                      )}
+                    </Badge>
                   </Row>
                   <Text size="xs">{msg}</Text>
                   {item.latencyMs != null ? (
