@@ -689,7 +689,10 @@ export async function runBridgeDaemon(cfg, opts = {}) {
       }
       const targetPort = Number(target.port || (useTls ? 443 : 80))
       const rawHost = target.hostname
-      const connectHost = rawHost === 'localhost' ? '127.0.0.1' : rawHost
+      // URL.hostname may keep IPv6 brackets (`[::1]`); strip before net/tls.connect.
+      let connectHost =
+        rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost
+      if (connectHost === 'localhost') connectHost = '127.0.0.1'
       const authority = target.host
       const servername = isIpHostname(rawHost) ? undefined : rawHost
       /** @type {net.Socket | tls.TLSSocket | null} */

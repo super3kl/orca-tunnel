@@ -312,6 +312,7 @@ if [[ "$UPGRADE" -eq 1 ]]; then
   BACKUP="${PREFIX}.bak.${STAMP}"
   UNIT_DST="/etc/systemd/system/${SERVICE_NAME}.service"
   UNIT_BAK="${UNIT_DST}.bak.${STAMP}"
+  UNIT_TMP="${UNIT_DST}.tmp.$$"
   UNIT_SRC="${SCRIPT_DIR}/orca-tunnel.service.example"
   OLD_MOVED=0
   NEW_INSTALLED=0
@@ -331,11 +332,22 @@ if [[ "$UPGRADE" -eq 1 ]]; then
         rm -rf "${PREFIX}.broken.${STAMP}" 2>/dev/null || true
       fi
     fi
-    if [[ "$UNIT_CHANGED" -eq 1 && -f "$UNIT_BAK" ]]; then
+    # Restore unit whenever we marked a change or live unit no longer matches backup.
+    local unit_needs_restore=0
+    if [[ "$UNIT_CHANGED" -eq 1 ]]; then
+      unit_needs_restore=1
+    elif [[ -f "$UNIT_BAK" && -f "$UNIT_DST" ]]; then
+      if ! cmp -s "$UNIT_BAK" "$UNIT_DST" 2>/dev/null; then
+        unit_needs_restore=1
+      fi
+    elif [[ -f "$UNIT_BAK" && ! -f "$UNIT_DST" ]]; then
+      unit_needs_restore=1
+    fi
+    if [[ "$unit_needs_restore" -eq 1 && -f "$UNIT_BAK" ]]; then
       cp -a "$UNIT_BAK" "$UNIT_DST" || true
       systemctl daemon-reload || true
     fi
-    if [[ "$OLD_MOVED" -eq 1 || "$NEW_INSTALLED" -eq 1 || "$UNIT_CHANGED" -eq 1 ]]; then
+    if [[ "$OLD_MOVED" -eq 1 || "$NEW_INSTALLED" -eq 1 || "$UNIT_CHANGED" -eq 1 || "$unit_needs_restore" -eq 1 ]]; then
       systemctl restart "$SERVICE_NAME" || true
     fi
   }
@@ -344,6 +356,9 @@ if [[ "$UPGRADE" -eq 1 ]]; then
     rm -rf "$TMP_TREE" 2>/dev/null || true
     if [[ -n "$STAGING" && -d "$STAGING" ]]; then
       rm -rf "$STAGING" 2>/dev/null || true
+    fi
+    if [[ -n "${UNIT_TMP:-}" ]]; then
+      rm -f "$UNIT_TMP" 2>/dev/null || true
     fi
     rm -rf "${PREFIX}.broken.${STAMP}" 2>/dev/null || true
   }
@@ -424,11 +439,23 @@ if [[ "$UPGRADE" -eq 1 ]]; then
   NEW_INSTALLED=1
 
   esc_prefix="$(sed_escape "$PREFIX")"
-  if ! sed -e "s|/opt/orca-tunnel|${esc_prefix}|g" "$UNIT_SRC" >"$UNIT_DST"; then
+  # Render into a sibling temp file first so a failing sed cannot truncate the live unit.
+  if ! sed -e "s|/opt/orca-tunnel|${esc_prefix}|g" "$UNIT_SRC" >"$UNIT_TMP"; then
     echo "error: failed to write unit ${UNIT_DST}" >&2
+    rm -f "$UNIT_TMP" 2>/dev/null || true
+    exit 1
+  fi
+  if [[ ! -s "$UNIT_TMP" ]]; then
+    echo "error: rendered unit ${UNIT_TMP} is empty" >&2
+    rm -f "$UNIT_TMP" 2>/dev/null || true
     exit 1
   fi
   UNIT_CHANGED=1
+  if ! mv "$UNIT_TMP" "$UNIT_DST"; then
+    echo "error: failed to install unit ${UNIT_DST}" >&2
+    exit 1
+  fi
+  UNIT_TMP=""
   if ! systemctl daemon-reload; then
     echo "error: systemctl daemon-reload failed" >&2
     exit 1

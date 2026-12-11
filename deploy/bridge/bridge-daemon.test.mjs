@@ -635,3 +635,59 @@ test('auth_err then abort disposes bridge dial with zero leftover peers', async 
   assert.equal(peers.size, 0)
   await new Promise((r) => server.close(r))
 })
+
+test('IPv6 [::1] loopback ws auth succeeds after stripping brackets for net.connect', async () => {
+  let bridgeAuth = false
+  const wss = new WebSocketServer({ host: '::1', port: 0 })
+  await new Promise((resolve, reject) => {
+    wss.once('listening', resolve)
+    wss.once('error', reject)
+  })
+  wss.on('connection', (ws) => {
+    ws.on('error', () => {})
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(String(raw))
+        if (msg?.type === 'auth') {
+          bridgeAuth = true
+          ws.send(JSON.stringify({ type: 'auth_ok', heartbeatMs: 60_000 }))
+        }
+      } catch {
+        /* ignore */
+      }
+    })
+  })
+  const port = wss.address().port
+  const cfg = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `[::1]:${port}`,
+    ORCA_TUNNEL_SERVER_ID: 'ipv6-loop',
+    ORCA_TUNNEL_TOKEN: TOKEN,
+    ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: '1'
+  })
+  assert.match(cfg.bridgeUrl, /^ws:\/\/\[::1\]:/)
+  const dialErrors = []
+  const originalConnect = net.connect
+  net.connect = (...args) => {
+    const s = originalConnect(...args)
+    s.on('error', (e) => dialErrors.push({ host: args[1], code: e.code }))
+    return s
+  }
+  try {
+    const ac = new AbortController()
+    const p = runBridgeDaemon(cfg, { signal: ac.signal })
+    for (let i = 0; i < 40 && !bridgeAuth; i++) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.equal(bridgeAuth, true)
+    assert.equal(
+      dialErrors.some((e) => e.code === 'ENOTFOUND' || String(e.host || '').includes('[')),
+      false
+    )
+    ac.abort()
+    await p
+  } finally {
+    net.connect = originalConnect
+  }
+  for (const ws of wss.clients) ws.terminate()
+  await new Promise((r) => wss.close(r))
+})
