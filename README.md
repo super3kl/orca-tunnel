@@ -1,53 +1,73 @@
 # Orca Tunnel
 
-Self-hosted WebSocket tunnel/relay for [Orca](https://github.com/stablyai/orca) ([`super3kl/orca-tunnel`](https://github.com/super3kl/orca-tunnel)): one normal domain, one Node process on a VPS, a pure-TypeScript plugin with **zero runtime npm deps** and **zero external binaries**.
+[English](./README.md) | [简体中文](./README.zh-CN.md)
 
-自托管 WebSocket 中继：单域名、单进程 VPS 中继 + 纯 TypeScript Orca 插件（零运行时依赖、无 frpc/Rust 等外部二进制）。
+Self-hosted WebSocket tunnel/relay for [Orca](https://github.com/stablyai/orca) ([`super3kl/orca-tunnel`](https://github.com/super3kl/orca-tunnel)): one public domain, one Node process on a VPS, and a pure-TypeScript plugin with **zero runtime npm deps** and **zero external binaries** (no frpc / Cloudflare Tunnel / Rust sidecars).
+
+## Features
+
+- **Pure TypeScript Orca plugin** — trusted-worker panel + bridge client, no runtime `node_modules` in the plugin tree
+- **Single-process VPS relay** — `server/relay-server.mjs` multiplexes Desktop / Mobile clients onto LAN or headless nodes
+- **Mobile QR pairing** — rewrite `orca://pair?code=…` endpoints to `wss://<relayHost>/s/<serverId>` and render an in-panel QR SVG
+- **One-click diagnose** — checks config, `/health` (with remote vs plugin version compare), Bearer auth via `GET /api/servers`, and local Orca reachability
+- **Authenticated fleet overview** — `GET /api/servers` returns online nodes with platform / version / mode metadata
+- **Bilingual UI** — `EN` / `中文` toggle persisted in plugin config
+- **Headless Linux bridge** — `deploy/bridge/install-bridge.sh` + `bridge-daemon.mjs` for nodes without the Orca desktop app
+- **One-command VPS upgrade** — `install-vps.sh --upgrade` preserves `/etc/orca-tunnel/orca-tunnel.env`, refreshes code, restarts the unit, and probes `/health`
 
 ## Architecture
 
-```text
-Phone / remote Orca          VPS (Caddy TLS)           Desktop Orca
-wss://host/s/<serverId>  →  relay-server.mjs  ←──  plugin bridge
-                            /_bridge (auth)         ws://127.0.0.1:6768
-                            /s/<serverId>           (local runtime)
-                            /api/servers (auth)
-                            /health
+```mermaid
+flowchart LR
+  subgraph clients [Clients]
+    Desktop["Desktop Orca<br/>plugin bridge"]
+    Mobile["Mobile Orca<br/>wss client"]
+  end
+
+  subgraph vps [Public VPS]
+    Relay["orca-tunnel<br/>relay-server.mjs<br/>/_bridge · /s/&lt;serverId&gt;<br/>/api/servers · /health"]
+  end
+
+  subgraph lan [LAN / private hosts]
+    Mac["Mac Orca node<br/>ws://127.0.0.1:6768"]
+    Linux["Headless Linux Orca<br/>bridge-daemon.mjs"]
+  end
+
+  Desktop -->|"wss://relay/_bridge<br/>Bearer token (first frame)"| Relay
+  Linux -->|"wss://relay/_bridge"| Relay
+  Mobile -->|"wss://relay/s/&lt;serverId&gt;"| Relay
+  Relay --> Mac
+  Relay --> Linux
 ```
 
 Multiplexed binary envelopes (`src/wire.mjs`) carry opaque Orca traffic. The auth token never appears in URLs.
 
-## Install the plugin
+| Path | Role |
+| --- | --- |
+| `WS /_bridge` | Authenticated bridge from a local Orca (plugin or headless daemon) |
+| `WS /s/<serverId>` | Public client endpoint rewritten into pairing links |
+| `GET /health` | `{ ok, version }` only — no bridge inventory |
+| `GET /api/servers` | Bearer-authed fleet snapshot (platform / version / mode meta) |
+
+## Quick start
+
+### 1. VPS relay (systemd)
 
 ```sh
-# From GitHub / the official or community catalog once published:
-orca plugin install super3kl/orca-tunnel
+# Fresh install (token required; 16–256 chars of A-Za-z0-9._~-)
+sudo bash deploy/vps/install-vps.sh --token 'your-long-random-token-here'
 
-# Local development (loads the folder; approval is interactive):
-orca plugin validate .
-orca plugin dev watch .
+# Preview without writing files
+bash deploy/vps/install-vps.sh --dry-run
+
+# Upgrade in place: preserve env, refresh code, npm ci, restart, curl /health
+sudo bash deploy/vps/install-vps.sh --upgrade
+bash deploy/vps/install-vps.sh --upgrade --dry-run
 ```
 
-Do **not** commit `node_modules/` or `.orca/`.
+Defaults: bind `127.0.0.1:8787`, prefix `/opt/orca-tunnel`, env file `/etc/orca-tunnel/orca-tunnel.env` (`0600`). Optional flags: `--prefix`, `--bind`, `--port`, `--ref TAG|BRANCH` (upgrade; defaults to newest `v*` tag, else `main`).
 
-## Deploy the VPS relay
-
-### Docker Compose
-
-```sh
-export ORCA_TUNNEL_TOKEN='your-long-random-token-here'
-export ORCA_TUNNEL_DOMAIN='orca.example.com'   # optional; defaults in Caddyfile
-cd deploy/vps
-docker compose up -d orca-tunnel
-# Optional TLS terminator (Caddy reaches the relay as orca-tunnel:8787 on the Compose network):
-# docker compose --profile caddy up -d
-```
-
-`Caddyfile.example` uses `{$ORCA_TUNNEL_UPSTREAM:127.0.0.1:8787}`. Compose sets `ORCA_TUNNEL_UPSTREAM=orca-tunnel:8787` so the Caddy container talks to the relay service — not its own loopback.
-
-### Host Caddy (systemd / bare metal)
-
-Point DNS at the host and include:
+Point DNS + TLS at the host (Caddy example):
 
 ```caddy
 orca.example.com {
@@ -55,71 +75,108 @@ orca.example.com {
 }
 ```
 
-Or reuse `deploy/vps/Caddyfile.example` (defaults to `127.0.0.1:8787` when `ORCA_TUNNEL_UPSTREAM` is unset). No wildcard cert needed.
+Or use Docker Compose under `deploy/vps/` (`ORCA_TUNNEL_TOKEN` required; optional `caddy` profile with `ORCA_TUNNEL_DOMAIN` defaulting to `orca.example.com`).
 
-### systemd
+### 2. Orca desktop plugin
 
 ```sh
-sudo bash deploy/vps/install-vps.sh --token 'your-long-random-token-here'
-# Preview only:
-bash deploy/vps/install-vps.sh --dry-run
+# Catalog / GitHub install
+orca plugin install super3kl/orca-tunnel
+
+# Later updates
+orca plugin update
 ```
 
-Env file: `/etc/orca-tunnel/orca-tunnel.env` (`0600`). Unit: `deploy/vps/orca-tunnel.service.example`.
+In the **Orca Tunnel** panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the Bearer token, then **Connect**. Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link into rewrite pairing. Toggle **EN / 中文** anytime; run **Diagnose** to compare remote `/health` version against the plugin (`0.3.0`) and verify `GET /api/servers` auth.
 
-## Multi-machine pairing
+Local development load (interactive approval):
 
-1. On the VPS, set a strong `ORCA_TUNNEL_TOKEN` (16–256 chars: `A-Za-z0-9._~-`).
-2. In the Orca Tunnel panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the token.
-3. Click **Connect**. Status bar shows `Orca Tunnel: Connected <rtt>ms`.
-4. Use **Generate Desktop / Mobile** or paste an `orca://pair?code=…` link into **Rewrite pairing**.
-5. The rewritten link points at `wss://<relayHost>/s/<serverId>` while preserving the Orca `v: 2` payload fields.
+```sh
+orca plugin validate .
+orca plugin dev watch .
+```
 
-## Relay fleet overview (v0.2+)
+### 3. Headless Linux bridge
 
-- **Authenticated read-only endpoint `GET /api/servers`**: requires `Authorization: Bearer <ORCA_TUNNEL_TOKEN>` (constant-time SHA-256 comparison, `Cache-Control: no-store`; `401` on missing/invalid token, `405` on non-`GET`).
-- Returns `{ ok, serverTime, uptimeMs, servers: [{ serverId, connectedAt, lastSeenAt, activeSessions }] }` sorted lexicographically by `serverId`, without exposing tokens, client IPs, or internal host headers.
-- The **Online nodes / Relay 在线节点总览** card in the panel displays total online nodes, VPS uptime, last refresh time, per-machine connection duration, active sessions, a **This machine / 本机** badge, and selectable `wss://<relayHost>/s/<serverId>` addresses.
-- **Backward compatibility**: against a v0.1 relay server (`404` on `/api/servers`), the panel shows a non-fatal upgrade hint while keeping tunneling working normally.
+On a machine that already runs Orca’s local WebSocket (default port `6768`) but has no desktop UI:
 
-## Bilingual UI (`EN / 简体中文`)
+```sh
+sudo bash deploy/bridge/install-bridge.sh \
+  --relay-host orca.example.com \
+  --server-id linux-node-1 \
+  --token 'your-long-random-token-here'
 
-- Use the **`EN / 中文`** toggle in the panel header to switch between English and Simplified Chinese at any time (auto-detected from system/Orca locale when unset).
-- Your choice is persisted in plugin config and updates the panel, status bar, and notifications immediately without overwriting unsaved form drafts.
+# Preview
+bash deploy/bridge/install-bridge.sh --dry-run
+```
+
+Env file: `/etc/orca-tunnel/orca-tunnel-bridge.env` (`0600`; pass `--force` to overwrite). Unit: `orca-tunnel-bridge`. Optional: `--local-port`, `--prefix`. Env vars: `ORCA_TUNNEL_RELAY_HOST`, `ORCA_TUNNEL_SERVER_ID`, `ORCA_TUNNEL_TOKEN`, `ORCA_TUNNEL_LOCAL_PORT`, `ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK` (`1` only enables plaintext `ws://` on loopback).
+
+## Fleet API (`GET /api/servers`)
+
+Requires `Authorization: Bearer <ORCA_TUNNEL_TOKEN>` (constant-time SHA-256 compare). Responses use `Cache-Control: no-store`. Missing/invalid token → `401`; non-`GET` → `405`.
+
+```json
+{
+  "ok": true,
+  "serverTime": 0,
+  "uptimeMs": 0,
+  "servers": [
+    {
+      "serverId": "mac-1",
+      "connectedAt": 0,
+      "lastSeenAt": 0,
+      "activeSessions": 0,
+      "meta": { "platform": "darwin", "version": "0.3.0", "mode": "plugin" }
+    }
+  ]
+}
+```
+
+`meta.platform` is `darwin` | `linux` | `win32` | `other`; `meta.mode` is `plugin` | `headless`. Against a v0.1 relay (`404` on `/api/servers`), the panel shows a non-fatal upgrade hint while tunneling still works.
 
 ## Security model
 
 | Concern | Behavior |
 | --- | --- |
-| Token storage | `orca.secrets` only (`hasToken` in UI state) |
-| Token in URLs | Never |
-| Transport | `wss://` and `https://` required except explicit loopback tests |
+| Non-loopback transport | Forced `https://` / `wss://` (plaintext only with `allowInsecureLoopback` on true loopback) |
+| Token storage | `orca.secrets` only (`hasToken` in UI state); never placed in URLs |
+| Bearer compare | Constant-time SHA-256 digests (`timingSafeEqual`) |
+| HTTP fetches | `redirect: 'manual'` — unexpected redirects are treated as failures |
+| Body / stream caps | Diagnose / fleet responses byte-capped; relay `ORCA_TUNNEL_MAX_PAYLOAD_BYTES` (default 16 MiB) |
 | Logs | `redactSecrets()` strips token / deviceToken / publicKeyB64 / pairing URLs |
-| Health | `{ ok, version }` only — no bridge inventory |
-| Fleet API | `GET /api/servers` Bearer auth + constant-time SHA-256 compare + `Cache-Control: no-store` |
-| Bridge auth | First-frame JSON + constant-time SHA-256 compare |
+| `/health` | `{ ok, version }` only — does not enumerate bridges or server IDs |
+| Bridge auth | First-frame JSON + constant-time token compare |
 
 ## Develop & verify
 
 ```sh
-# Plugin
+# Plugin gates (requires Orca CLI / desktop host)
 orca plugin validate . --json
+orca plugin types .
 npx tsc -p .
 orca plugin test . --json
 orca plugin check . --json
 
-# Server (install deps under server/ only; gitignored)
-cd server && npm install && cd ..
+# Pure Node tests (no Orca binary; what CI runs)
+cd server && npm ci --ignore-scripts && cd ..
 node --test server/relay-server.test.mjs
+node --test deploy/bridge/bridge-daemon.test.mjs
+node --experimental-strip-types --test src/qr.test.ts
 
 # Installer syntax + dry-run
 bash -n deploy/vps/install-vps.sh
 bash deploy/vps/install-vps.sh --dry-run
+bash deploy/vps/install-vps.sh --upgrade --dry-run
+bash -n deploy/bridge/install-bridge.sh
+bash deploy/bridge/install-bridge.sh --dry-run
 ```
+
+Do **not** commit `node_modules/`, `.orca/`, or `assets/qr-latest.svg` (local QR scratch file).
 
 ## Publish
 
-1. Bump `version` in `orca-plugin.json`.
+1. Bump `version` in `orca-plugin.json` (and keep `server/package.json` / bridge `VERSION` in sync).
 2. Commit, push, tag `v<version>`.
 3. Add GitHub topic `orca-plugin`.
 4. `orca plugin release-entry . --json` for catalog paste.

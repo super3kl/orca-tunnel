@@ -1,0 +1,186 @@
+# Orca Tunnel
+
+[English](./README.md) | [简体中文](./README.zh-CN.md)
+
+面向 [Orca](https://github.com/stablyai/orca) 的自托管 WebSocket 隧道 / 中继（[`super3kl/orca-tunnel`](https://github.com/super3kl/orca-tunnel)）：一个公网域名、VPS 上一个 Node 进程，以及**零运行时 npm 依赖、零外部二进制**的纯 TypeScript 插件（无需 frpc / Cloudflare Tunnel / Rust 侧车）。
+
+## 核心特性
+
+- **纯 TypeScript Orca 插件** — trusted-worker 面板 + 桥接客户端，插件树无运行时 `node_modules`
+- **单进程 VPS 中转** — `server/relay-server.mjs` 将桌面 / 移动端客户端复用到局域网或无头节点
+- **移动端扫码配对** — 将 `orca://pair?code=…` 的 endpoint 改写为 `wss://<relayHost>/s/<serverId>`，并在面板内渲染 QR SVG
+- **一键连通性诊断** — 校验配置、`/health`（远端与插件版本对比）、经 `GET /api/servers` 的 Bearer 鉴权，以及本机 Orca 可达性
+- **鉴权多机在线总览** — `GET /api/servers` 返回在线节点及 platform / version / mode 元数据
+- **中英文界面** — `EN` / `中文` 一键切换，选择写入插件配置
+- **无头 Linux 桥接** — `deploy/bridge/install-bridge.sh` + `bridge-daemon.mjs`，无需 Orca 桌面端
+- **VPS 一键升级** — `install-vps.sh --upgrade` 保留 `/etc/orca-tunnel/orca-tunnel.env`，刷新代码、重启单元并探测 `/health`
+
+## 架构
+
+```mermaid
+flowchart LR
+  subgraph clients [客户端]
+    Desktop["桌面 Orca<br/>插件桥接"]
+    Mobile["移动端 Orca<br/>wss 客户端"]
+  end
+
+  subgraph vps [公网 VPS]
+    Relay["orca-tunnel<br/>relay-server.mjs<br/>/_bridge · /s/&lt;serverId&gt;<br/>/api/servers · /health"]
+  end
+
+  subgraph lan [局域网 / 私有主机]
+    Mac["Mac Orca 节点<br/>ws://127.0.0.1:6768"]
+    Linux["无头 Linux Orca<br/>bridge-daemon.mjs"]
+  end
+
+  Desktop -->|"wss://relay/_bridge<br/>首帧 Bearer token"| Relay
+  Linux -->|"wss://relay/_bridge"| Relay
+  Mobile -->|"wss://relay/s/&lt;serverId&gt;"| Relay
+  Relay --> Mac
+  Relay --> Linux
+```
+
+二进制信封（`src/wire.mjs`）承载不透明 Orca 流量。鉴权 token **永不**出现在 URL 中。
+
+| 路径 | 作用 |
+| --- | --- |
+| `WS /_bridge` | 来自本机 Orca（插件或无头守护进程）的鉴权桥接 |
+| `WS /s/<serverId>` | 写入配对链接的公开客户端入口 |
+| `GET /health` | 仅 `{ ok, version }` — 不枚举桥接或节点 |
+| `GET /api/servers` | Bearer 鉴权的多机快照（含 platform / version / mode） |
+
+## 快速开始
+
+### 1. VPS 中继（systemd）
+
+```sh
+# 全新安装（必须提供 token；长度 16–256，字符集 A-Za-z0-9._~-）
+sudo bash deploy/vps/install-vps.sh --token 'your-long-random-token-here'
+
+# 仅预览，不写文件
+bash deploy/vps/install-vps.sh --dry-run
+
+# 原地升级：保留 env、刷新代码、npm ci、重启、curl /health
+sudo bash deploy/vps/install-vps.sh --upgrade
+bash deploy/vps/install-vps.sh --upgrade --dry-run
+```
+
+默认：绑定 `127.0.0.1:8787`，安装前缀 `/opt/orca-tunnel`，环境文件 `/etc/orca-tunnel/orca-tunnel.env`（权限 `0600`）。可选参数：`--prefix`、`--bind`、`--port`、`--ref TAG|BRANCH`（升级时用；默认最新 `v*` 标签，否则 `main`）。
+
+将 DNS + TLS 指向主机（Caddy 示例）：
+
+```caddy
+orca.example.com {
+	reverse_proxy 127.0.0.1:8787
+}
+```
+
+也可使用 `deploy/vps/` 下的 Docker Compose（必须设置 `ORCA_TUNNEL_TOKEN`；可选 `caddy` profile，`ORCA_TUNNEL_DOMAIN` 默认为 `orca.example.com`）。
+
+### 2. Orca 桌面插件
+
+```sh
+# 目录 / GitHub 正式安装
+orca plugin install super3kl/orca-tunnel
+
+# 后续原生更新
+orca plugin update
+```
+
+在 **Orca Tunnel** 面板中：填写 **Relay host**（如 `orca.example.com`）、**Server ID**（每机唯一）、保存 Bearer token，然后点 **Connect**。可用 **Generate Desktop / Mobile**、扫描 QR，或将 `orca://pair?code=…` 粘贴到改写配对。随时切换 **EN / 中文**；点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.0`），并验证 `GET /api/servers` 鉴权。
+
+本地开发加载（交互式审批）：
+
+```sh
+orca plugin validate .
+orca plugin dev watch .
+```
+
+### 3. 无头 Linux 节点桥接
+
+在已运行 Orca 本机 WebSocket（默认端口 `6768`）但无桌面 UI 的机器上：
+
+```sh
+sudo bash deploy/bridge/install-bridge.sh \
+  --relay-host orca.example.com \
+  --server-id linux-node-1 \
+  --token 'your-long-random-token-here'
+
+# 预览
+bash deploy/bridge/install-bridge.sh --dry-run
+```
+
+环境文件：`/etc/orca-tunnel/orca-tunnel-bridge.env`（`0600`；覆盖需加 `--force`）。单元名：`orca-tunnel-bridge`。可选：`--local-port`、`--prefix`。环境变量：`ORCA_TUNNEL_RELAY_HOST`、`ORCA_TUNNEL_SERVER_ID`、`ORCA_TUNNEL_TOKEN`、`ORCA_TUNNEL_LOCAL_PORT`、`ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK`（仅当为 `1` 时允许回环明文 `ws://`）。
+
+## 多机总览 API（`GET /api/servers`）
+
+需要 `Authorization: Bearer <ORCA_TUNNEL_TOKEN>`（常量时间 SHA-256 比较）。响应带 `Cache-Control: no-store`。缺失/错误 token → `401`；非 `GET` → `405`。
+
+```json
+{
+  "ok": true,
+  "serverTime": 0,
+  "uptimeMs": 0,
+  "servers": [
+    {
+      "serverId": "mac-1",
+      "connectedAt": 0,
+      "lastSeenAt": 0,
+      "activeSessions": 0,
+      "meta": { "platform": "darwin", "version": "0.3.0", "mode": "plugin" }
+    }
+  ]
+}
+```
+
+`meta.platform` 为 `darwin` | `linux` | `win32` | `other`；`meta.mode` 为 `plugin` | `headless`。若对端仍是 v0.1 中继（`/api/servers` 返回 `404`），面板会给出非致命升级提示，隧道本身仍可工作。
+
+## 安全模型
+
+| 关注点 | 行为 |
+| --- | --- |
+| 非回环传输 | 强制 `https://` / `wss://`（明文仅在真正回环且开启 `allowInsecureLoopback` 时允许） |
+| Token 存储 | 仅 `orca.secrets`（UI 只暴露 `hasToken`）；永不写入 URL |
+| Bearer 比较 | 常量时间 SHA-256 摘要（`timingSafeEqual`） |
+| HTTP 拉取 | `redirect: 'manual'` — 意外重定向视为失败 |
+| 正文 / 流式限额 | 诊断与 fleet 响应有字节上限；中继 `ORCA_TUNNEL_MAX_PAYLOAD_BYTES`（默认 16 MiB） |
+| 日志 | `redactSecrets()` 剥离 token / deviceToken / publicKeyB64 / 配对 URL |
+| `/health` | 仅 `{ ok, version }` — 不枚举桥接或 serverId |
+| 桥接鉴权 | 首帧 JSON + 常量时间 token 比较 |
+
+## 开发与验证
+
+```sh
+# 插件门禁（需要 Orca CLI / 桌面宿主）
+orca plugin validate . --json
+orca plugin types .
+npx tsc -p .
+orca plugin test . --json
+orca plugin check . --json
+
+# 纯 Node 测试（无 Orca 二进制；与 CI 一致）
+cd server && npm ci --ignore-scripts && cd ..
+node --test server/relay-server.test.mjs
+node --test deploy/bridge/bridge-daemon.test.mjs
+node --experimental-strip-types --test src/qr.test.ts
+
+# 安装脚本语法检查与 dry-run
+bash -n deploy/vps/install-vps.sh
+bash deploy/vps/install-vps.sh --dry-run
+bash deploy/vps/install-vps.sh --upgrade --dry-run
+bash -n deploy/bridge/install-bridge.sh
+bash deploy/bridge/install-bridge.sh --dry-run
+```
+
+请勿提交 `node_modules/`、`.orca/` 或 `assets/qr-latest.svg`（本地 QR 临时文件）。
+
+## 发布
+
+1. 更新 `orca-plugin.json` 的 `version`（并与 `server/package.json`、桥接 `VERSION` 保持一致）。
+2. 提交、推送、打标签 `v<version>`。
+3. 添加 GitHub topic `orca-plugin`。
+4. `orca plugin release-entry . --json` 生成目录粘贴条目。
+
+## 许可证
+
+MIT — 见 [LICENSE](./LICENSE)。

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    name: Node relay / bridge / QR + installer dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install server dependencies
+        working-directory: server
+        run: npm ci --ignore-scripts
+
+      - name: Run pure Node tests (no Orca host)
+        run: |
+          node --test server/relay-server.test.mjs
+          node --test deploy/bridge/bridge-daemon.test.mjs
+          node --experimental-strip-types --test src/qr.test.ts
+
+      - name: Validate VPS installer
+        run: |
+          bash -n deploy/vps/install-vps.sh
+          bash deploy/vps/install-vps.sh --dry-run
+          bash deploy/vps/install-vps.sh --upgrade --dry-run
+
+      - name: Validate bridge installer
+        run: |
+          bash -n deploy/bridge/install-bridge.sh
+          bash deploy/bridge/install-bridge.sh --dry-run
