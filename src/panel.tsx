@@ -1,7 +1,8 @@
 /**
  * Orca Components sidebar panel.
- * Pure atoms — no React hooks/DOM, no direct network, no polling timers for time.
+ * Pure atoms — no React hooks/DOM, no direct network.
  * Live status pushes update status atoms ONLY and NEVER overwrite unsaved form drafts.
+ * Fleet auto-refresh uses a panel-lifetime timer cleared on unmount.
  */
 import {
   atom,
@@ -11,9 +12,11 @@ import {
   Callout,
   Card,
   Code,
+  Collapsible,
   EmptyState,
   env,
   Heading,
+  Image,
   Input,
   plugin,
   read,
@@ -43,6 +46,7 @@ import {
   statusLabel,
   type BridgeState,
   type BridgeStatus,
+  type DiagnoseResult,
   type FleetResult,
   type RelayConfig
 } from './protocol.ts'
@@ -61,18 +65,16 @@ const clientEndpoint = atom<string | null>(null)
 const logsText = atom('')
 const notice = atom<string | null>(null)
 
-// Saved config summary & locale — updated from worker state without touching drafts
 const savedRelayHost = atom('')
 const savedServerId = atom('')
 const savedAllowInsecureLoopback = atom(false)
 const configuredLocale = atom<Locale | undefined>(undefined)
 
-// Relay fleet overview state
 const fleet = atom<FleetResult | null>(null)
 const fleetLoading = atom(false)
 const selectedEndpoint = atom('')
+const fleetAutoRefresh = atom(false)
 
-// Draft form — only synced on initial load, after successful saveConfig, or explicit reset
 const draftRelayHost = atom('')
 const draftServerId = atom('')
 const draftLocalOrcaPort = atom('6768')
@@ -80,13 +82,31 @@ const draftAutoConnect = atom(false)
 const draftToken = atom('')
 const pairingInput = atom('')
 const pairingOutput = atom('')
+const pairingQrAsset = atom<string | null>(null)
+const pairingQrError = atom<MessageKey | null>(null)
+const pairingQrRev = atom(0)
+const pairingManualOpen = atom(false)
+const settingsExpanded = atom(true)
+
+const diagnoseLoading = atom(false)
+const diagnoseResult = atom<DiagnoseResult | null>(null)
 
 let panelSignal: AbortSignal | null = null
 let fleetRequestSeq = 0
 let fleetContextGen = 0
+let fleetAutoTimer: ReturnType<typeof setInterval> | null = null
+let diagnoseRequestSeq = 0
 
 function currentLocale(): Locale {
   return resolveLocale(read(configuredLocale), env.locale)
+}
+
+function draftsDirty(): boolean {
+  return (
+    read(draftRelayHost).trim() !== read(savedRelayHost).trim() ||
+    read(draftServerId).trim() !== read(savedServerId).trim() ||
+    read(draftToken).trim().length > 0
+  )
 }
 
 function invalidatePanelFleetContext(): void {
@@ -94,6 +114,13 @@ function invalidatePanelFleetContext(): void {
   fleetRequestSeq++
   set(fleetLoading, false)
   set(fleet, null)
+}
+
+function clearFleetAutoTimer(): void {
+  if (fleetAutoTimer != null) {
+    clearInterval(fleetAutoTimer)
+    fleetAutoTimer = null
+  }
 }
 
 function applyStatus(state: BridgeState): void {
@@ -147,6 +174,13 @@ function applyStatus(state: BridgeState): void {
       })
       .join('\n')
   )
+
+  // Collapse config when connected with no draft; expand otherwise
+  if (state.status === 'connected' && !draftsDirty()) {
+    set(settingsExpanded, false)
+  } else if (state.status !== 'connected') {
+    set(settingsExpanded, true)
+  }
 }
 
 function syncDraftsFromConfig(config: RelayConfig): void {
@@ -195,6 +229,23 @@ async function refreshFleet(opts?: { force?: boolean }): Promise<void> {
   } finally {
     if (!panelSignal?.aborted && seq === fleetRequestSeq) {
       set(fleetLoading, false)
+    }
+  }
+}
+
+async function runDiagnose(): Promise<void> {
+  const seq = ++diagnoseRequestSeq
+  set(diagnoseLoading, true)
+  try {
+    const result = await plugin.request('orcaTunnel.diagnose')
+    if (panelSignal?.aborted || seq !== diagnoseRequestSeq) return
+    set(diagnoseResult, result)
+  } catch (err) {
+    if (panelSignal?.aborted || seq !== diagnoseRequestSeq) return
+    set(notice, err instanceof Error ? err.message : String(err))
+  } finally {
+    if (!panelSignal?.aborted && seq === diagnoseRequestSeq) {
+      set(diagnoseLoading, false)
     }
   }
 }
@@ -250,14 +301,29 @@ function resetDrafts(): void {
   })
 }
 
+function syncFleetAutoRefresh(enabled: boolean): void {
+  clearFleetAutoTimer()
+  if (!enabled || panelSignal?.aborted) return
+  const ctxGen = fleetContextGen
+  fleetAutoTimer = setInterval(() => {
+    if (panelSignal?.aborted || ctxGen !== fleetContextGen) {
+      clearFleetAutoTimer()
+      return
+    }
+    if (!read(hasToken) || !read(savedRelayHost)) return
+    void refreshFleet({ force: true })
+  }, 15_000)
+}
+
 export function setup(ctx: PanelContext): () => void {
   panelSignal = ctx.signal
   fleetRequestSeq = 0
   fleetContextGen = 0
+  diagnoseRequestSeq = 0
+  clearFleetAutoTimer()
   ctx.subscriptions.push(
     plugin.on('orcaTunnel.state', (payload) => {
       const prevStatus = read(status)
-      // Status/log/latency/fleet ONLY — never overwrite unsaved drafts
       applyStatus(payload)
       if (
         prevStatus !== 'connected' &&
@@ -279,6 +345,8 @@ export function setup(ctx: PanelContext): () => void {
       panelSignal = null
       fleetRequestSeq++
       fleetContextGen++
+      diagnoseRequestSeq++
+      clearFleetAutoTimer()
     }
   }
 }
@@ -307,6 +375,7 @@ export default function Panel() {
   const msg = read(notice)
   const tokenSet = read(hasToken)
   const connected = read(connectedAt)
+  const showSettings = read(settingsExpanded) || st !== 'connected' || draftsDirty()
 
   return (
     <Stack gap="md">
@@ -378,38 +447,64 @@ export default function Panel() {
         </Stack>
       </Card>
 
+      <DiagnoseCard locale={locale} />
+
       <FleetCard locale={locale} />
 
       <Card title={t(locale, 'card.settings.title')} description={t(locale, 'card.settings.desc')}>
         <Stack gap="sm">
-          <Input
-            label={t(locale, 'settings.relayHost')}
-            placeholder={t(locale, 'settings.relayHostPlaceholder')}
-            value={read(draftRelayHost)}
-            onChange={(v) => set(draftRelayHost, v)}
-          />
-          <Input
-            label={t(locale, 'settings.serverId')}
-            placeholder={t(locale, 'settings.serverIdPlaceholder')}
-            value={read(draftServerId)}
-            onChange={(v) => set(draftServerId, v)}
-          />
-          <Input
-            label={t(locale, 'settings.localPort')}
-            value={read(draftLocalOrcaPort)}
-            onChange={(v) => set(draftLocalOrcaPort, v)}
-          />
-          <Switch
-            label={t(locale, 'settings.autoConnect')}
-            checked={read(draftAutoConnect)}
-            onChange={(v) => set(draftAutoConnect, v)}
-          />
-          <Row gap="xs">
-            <Button onPress={() => void saveConfig()}>{t(locale, 'settings.save')}</Button>
-            <Button variant="ghost" onPress={resetDrafts}>
-              {t(locale, 'settings.reset')}
-            </Button>
-          </Row>
+          {!showSettings ? (
+            <Stack gap="xs">
+              <Text size="sm">
+                {t(locale, 'settings.connectedSummary', {
+                  host: read(savedRelayHost) || '—',
+                  serverId: read(savedServerId) || '—'
+                })}
+              </Text>
+              <Text size="xs" muted>
+                {t(locale, 'settings.compactHint')}
+              </Text>
+              <Button size="sm" variant="outline" onPress={() => set(settingsExpanded, true)}>
+                {t(locale, 'settings.editConfig')}
+              </Button>
+            </Stack>
+          ) : (
+            <Stack gap="sm">
+              {st === 'connected' && !draftsDirty() ? (
+                <Button size="sm" variant="ghost" onPress={() => set(settingsExpanded, false)}>
+                  {t(locale, 'settings.hideConfig')}
+                </Button>
+              ) : null}
+              <Input
+                label={t(locale, 'settings.relayHost')}
+                placeholder={t(locale, 'settings.relayHostPlaceholder')}
+                value={read(draftRelayHost)}
+                onChange={(v) => set(draftRelayHost, v)}
+              />
+              <Input
+                label={t(locale, 'settings.serverId')}
+                placeholder={t(locale, 'settings.serverIdPlaceholder')}
+                value={read(draftServerId)}
+                onChange={(v) => set(draftServerId, v)}
+              />
+              <Input
+                label={t(locale, 'settings.localPort')}
+                value={read(draftLocalOrcaPort)}
+                onChange={(v) => set(draftLocalOrcaPort, v)}
+              />
+              <Switch
+                label={t(locale, 'settings.autoConnect')}
+                checked={read(draftAutoConnect)}
+                onChange={(v) => set(draftAutoConnect, v)}
+              />
+              <Row gap="xs" wrap>
+                <Button onPress={() => void saveConfig()}>{t(locale, 'settings.save')}</Button>
+                <Button variant="ghost" onPress={resetDrafts}>
+                  {t(locale, 'settings.reset')}
+                </Button>
+              </Row>
+            </Stack>
+          )}
         </Stack>
       </Card>
 
@@ -421,131 +516,65 @@ export default function Panel() {
               {tokenSet ? t(locale, 'token.set') : t(locale, 'token.notSet')}
             </Badge>
           </Text>
-          <Input
-            label={t(locale, 'token.inputLabel')}
-            type="password"
-            placeholder={
-              tokenSet ? t(locale, 'token.placeholderSet') : t(locale, 'token.placeholderUnset')
-            }
-            value={read(draftToken)}
-            onChange={(v) => set(draftToken, v)}
-          />
-          <Row gap="xs">
-            <Button
-              onPress={() => {
-                const tok = read(draftToken).trim()
-                if (!tok) {
-                  set(notice, t(currentLocale(), 'notice.enterTokenFirst'))
-                  return
+          {showSettings ? (
+            <>
+              <Input
+                label={t(locale, 'token.inputLabel')}
+                type="password"
+                placeholder={
+                  tokenSet ? t(locale, 'token.placeholderSet') : t(locale, 'token.placeholderUnset')
                 }
-                void plugin
-                  .request('orcaTunnel.setToken', { token: tok })
-                  .then((state) => {
-                    if (panelSignal?.aborted) return
-                    invalidatePanelFleetContext()
-                    applyStatus(state)
-                    set(draftToken, '')
-                    set(notice, t(currentLocale(), 'notice.tokenSaved'))
-                    if (state.config.relayHost) {
-                      void refreshFleet({ force: true })
+                value={read(draftToken)}
+                onChange={(v) => set(draftToken, v)}
+              />
+              <Row gap="xs" wrap>
+                <Button
+                  onPress={() => {
+                    const tok = read(draftToken).trim()
+                    if (!tok) {
+                      set(notice, t(currentLocale(), 'notice.enterTokenFirst'))
+                      return
                     }
-                  })
-                  .catch((e) => set(notice, e instanceof Error ? e.message : String(e)))
-              }}
-            >
-              {t(locale, 'token.save')}
-            </Button>
-            <Button
-              variant="ghost"
-              tone="danger"
-              onPress={() => {
-                void plugin.request('orcaTunnel.clearToken').then((state) => {
-                  if (panelSignal?.aborted) return
-                  invalidatePanelFleetContext()
-                  applyStatus(state)
-                  set(draftToken, '')
-                  set(selectedEndpoint, '')
-                  set(notice, t(currentLocale(), 'notice.tokenCleared'))
-                })
-              }}
-            >
-              {t(locale, 'token.clear')}
-            </Button>
-          </Row>
-        </Stack>
-      </Card>
-
-      <Card title={t(locale, 'card.pairing.title')} description={t(locale, 'card.pairing.desc')}>
-        <Stack gap="sm">
-          <Row gap="xs" wrap>
-            <Button
-              size="sm"
-              onPress={() => {
-                void plugin
-                  .request('orcaTunnel.generatePairing', { platform: 'desktop' })
-                  .then((r) => {
-                    if (panelSignal?.aborted) return
-                    if (r.ok) {
-                      set(pairingOutput, r.pairingUrl)
-                      set(notice, t(currentLocale(), 'notice.desktopPairingReady'))
-                    } else set(notice, r.error)
-                  })
-              }}
-            >
-              {t(locale, 'pairing.genDesktop')}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onPress={() => {
-                void plugin
-                  .request('orcaTunnel.generatePairing', { platform: 'mobile' })
-                  .then((r) => {
-                    if (panelSignal?.aborted) return
-                    if (r.ok) {
-                      set(pairingOutput, r.pairingUrl)
-                      set(notice, t(currentLocale(), 'notice.mobilePairingReady'))
-                    } else set(notice, r.error)
-                  })
-              }}
-            >
-              {t(locale, 'pairing.genMobile')}
-            </Button>
-          </Row>
-          <Textarea
-            label={t(locale, 'pairing.inputLabel')}
-            rows={3}
-            value={read(pairingInput)}
-            onChange={(v) => set(pairingInput, v)}
-          />
-          <Button
-            onPress={() => {
-              void plugin
-                .request('orcaTunnel.rewritePairing', { pairing: read(pairingInput) })
-                .then((r) => {
-                  if (panelSignal?.aborted) return
-                  if (r.ok) {
-                    set(pairingOutput, r.pairingUrl)
-                    set(
-                      notice,
-                      t(currentLocale(), 'notice.rewroteEndpoint', { endpoint: r.endpoint })
-                    )
-                  } else set(notice, r.error)
-                })
-            }}
-          >
-            {t(locale, 'pairing.rewrite')}
-          </Button>
-          {read(pairingOutput) ? (
-            <Textarea
-              label={t(locale, 'pairing.outputLabel')}
-              rows={3}
-              value={read(pairingOutput)}
-              onChange={(v) => set(pairingOutput, v)}
-            />
+                    void plugin
+                      .request('orcaTunnel.setToken', { token: tok })
+                      .then((state) => {
+                        if (panelSignal?.aborted) return
+                        invalidatePanelFleetContext()
+                        applyStatus(state)
+                        set(draftToken, '')
+                        set(notice, t(currentLocale(), 'notice.tokenSaved'))
+                        if (state.config.relayHost) {
+                          void refreshFleet({ force: true })
+                        }
+                      })
+                      .catch((e) => set(notice, e instanceof Error ? e.message : String(e)))
+                  }}
+                >
+                  {t(locale, 'token.save')}
+                </Button>
+                <Button
+                  variant="ghost"
+                  tone="danger"
+                  onPress={() => {
+                    void plugin.request('orcaTunnel.clearToken').then((state) => {
+                      if (panelSignal?.aborted) return
+                      invalidatePanelFleetContext()
+                      applyStatus(state)
+                      set(draftToken, '')
+                      set(selectedEndpoint, '')
+                      set(notice, t(currentLocale(), 'notice.tokenCleared'))
+                    })
+                  }}
+                >
+                  {t(locale, 'token.clear')}
+                </Button>
+              </Row>
+            </>
           ) : null}
         </Stack>
       </Card>
+
+      <PairingCard locale={locale} />
 
       <Card title={t(locale, 'card.logs.title')} description={t(locale, 'card.logs.desc')}>
         <Stack gap="sm">
@@ -575,6 +604,248 @@ export default function Panel() {
   )
 }
 
+function diagnoseTone(
+  status: 'ok' | 'warn' | 'fail' | 'skip'
+): 'success' | 'warning' | 'danger' | 'neutral' {
+  switch (status) {
+    case 'ok':
+      return 'success'
+    case 'warn':
+      return 'warning'
+    case 'fail':
+      return 'danger'
+    default:
+      return 'neutral'
+  }
+}
+
+function DiagnoseCard({ locale }: { locale: Locale }) {
+  const result = read(diagnoseResult)
+  const busy = read(diagnoseLoading)
+  return (
+    <Card title={t(locale, 'card.diagnose.title')} description={t(locale, 'card.diagnose.desc')}>
+      <Stack gap="sm">
+        <Button
+          size="sm"
+          icon="activity"
+          disabled={busy}
+          onPress={() => void runDiagnose()}
+        >
+          {busy ? t(locale, 'diagnose.running') : t(locale, 'diagnose.run')}
+        </Button>
+        {busy && !result ? <Spinner label={t(locale, 'diagnose.running')} /> : null}
+        {result ? (
+          <Stack gap="xs">
+            {result.items.map((item) => {
+              const titleKey =
+                item.id === 'config'
+                  ? 'diagnose.item.config'
+                  : item.id === 'health'
+                    ? 'diagnose.item.health'
+                    : item.id === 'auth'
+                      ? 'diagnose.item.auth'
+                      : 'diagnose.item.localOrca'
+              const msg =
+                formatLocalizedError(
+                  locale,
+                  item.messageCode,
+                  item.messageParams ?? null,
+                  null,
+                  item.detail ?? null
+                ) ?? t(locale, item.messageCode, item.messageParams)
+              return (
+                <Box key={item.id} border padding="sm" radius="md" gap="xs">
+                  <Row justify="between" align="center" wrap gap="xs">
+                    <Text size="sm" weight="semibold">
+                      {t(locale, titleKey)}
+                    </Text>
+                    <Badge tone={diagnoseTone(item.status)}>{item.status}</Badge>
+                  </Row>
+                  <Text size="xs">{msg}</Text>
+                  {item.latencyMs != null ? (
+                    <Text size="xs" muted>
+                      {Math.round(item.latencyMs)}ms
+                    </Text>
+                  ) : null}
+                </Box>
+              )
+            })}
+          </Stack>
+        ) : null}
+      </Stack>
+    </Card>
+  )
+}
+
+function applyPairingSuccess(
+  r: {
+    pairingUrl: string
+    endpoint: string
+    qrAsset?: string
+    qrVersion?: number
+    qrErrorCode?: MessageKey
+  },
+  noticeKey: MessageKey,
+  noticeParams?: Record<string, string | number>
+): void {
+  set(pairingOutput, r.pairingUrl)
+  if (r.qrAsset) {
+    set(pairingQrAsset, r.qrAsset)
+    set(pairingQrError, null)
+    set(pairingQrRev, read(pairingQrRev) + 1)
+  } else if (r.qrErrorCode) {
+    set(pairingQrAsset, null)
+    set(pairingQrError, r.qrErrorCode)
+  }
+  set(
+    notice,
+    noticeParams ? t(currentLocale(), noticeKey, noticeParams) : t(currentLocale(), noticeKey)
+  )
+}
+
+function PairingCard({ locale }: { locale: Locale }) {
+  const output = read(pairingOutput)
+  const qrAsset = read(pairingQrAsset)
+  const qrErr = read(pairingQrError)
+  const qrRev = read(pairingQrRev)
+  return (
+    <Card title={t(locale, 'card.pairing.title')} description={t(locale, 'card.pairing.desc')}>
+      <Stack gap="sm">
+        <Row gap="xs" wrap>
+          <Button
+            size="sm"
+            onPress={() => {
+              void plugin
+                .request('orcaTunnel.generatePairing', { platform: 'desktop' })
+                .then((r) => {
+                  if (panelSignal?.aborted) return
+                  if (r.ok) applyPairingSuccess(r, 'notice.desktopPairingReady')
+                  else set(notice, r.error)
+                })
+            }}
+          >
+            {t(locale, 'pairing.genDesktop')}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onPress={() => {
+              void plugin
+                .request('orcaTunnel.generatePairing', { platform: 'mobile' })
+                .then((r) => {
+                  if (panelSignal?.aborted) return
+                  if (r.ok) applyPairingSuccess(r, 'notice.mobilePairingReady')
+                  else set(notice, r.error)
+                })
+            }}
+          >
+            {t(locale, 'pairing.genMobile')}
+          </Button>
+        </Row>
+
+        {output ? (
+          <Stack gap="xs">
+            <Textarea
+              label={t(locale, 'pairing.outputLabel')}
+              rows={3}
+              value={output}
+              onChange={(v) => {
+                set(pairingOutput, v)
+                void plugin.request('orcaTunnel.prepareQr', { text: v }).then((qr) => {
+                  if (panelSignal?.aborted) return
+                  if (qr.ok) {
+                    set(pairingQrAsset, qr.src)
+                    set(pairingQrError, null)
+                    set(pairingQrRev, read(pairingQrRev) + 1)
+                  } else {
+                    set(pairingQrAsset, null)
+                    set(pairingQrError, qr.errorCode)
+                  }
+                })
+              }}
+            />
+            {qrAsset ? (
+              <Stack gap="xs">
+                <Text size="xs" muted>
+                  {t(locale, 'pairing.qrLabel')}
+                </Text>
+                <Box
+                  border
+                  padding="sm"
+                  radius="md"
+                  background="card"
+                  align="center"
+                  justify="center"
+                >
+                  <Image
+                    key={qrRev}
+                    src={qrAsset}
+                    alt={t(locale, 'pairing.qrLabel')}
+                    size="full"
+                    fit="contain"
+                  />
+                </Box>
+              </Stack>
+            ) : qrErr ? (
+              <Callout tone="warning" title={t(locale, 'pairing.qrTooLarge')}>
+                <Text size="xs">{t(locale, qrErr)}</Text>
+              </Callout>
+            ) : null}
+          </Stack>
+        ) : (
+          <Text size="xs" muted>
+            {t(locale, 'pairing.qrEmpty')}
+          </Text>
+        )}
+
+        <Collapsible
+          title={t(locale, 'pairing.manualToggle')}
+          open={read(pairingManualOpen)}
+          onChange={(open) => set(pairingManualOpen, open)}
+        >
+          <Stack gap="sm">
+            <Textarea
+              label={t(locale, 'pairing.inputLabel')}
+              rows={3}
+              value={read(pairingInput)}
+              onChange={(v) => set(pairingInput, v)}
+            />
+            <Button
+              onPress={() => {
+                void plugin
+                  .request('orcaTunnel.rewritePairing', { pairing: read(pairingInput) })
+                  .then((r) => {
+                    if (panelSignal?.aborted) return
+                    if (r.ok) {
+                      applyPairingSuccess(r, 'notice.rewroteEndpoint', { endpoint: r.endpoint })
+                    } else set(notice, r.error)
+                  })
+              }}
+            >
+              {t(locale, 'pairing.rewrite')}
+            </Button>
+          </Stack>
+        </Collapsible>
+      </Stack>
+    </Card>
+  )
+}
+
+function platformLabel(locale: Locale, platform?: string): string {
+  switch (platform) {
+    case 'darwin':
+      return t(locale, 'fleet.platformDarwin')
+    case 'linux':
+      return t(locale, 'fleet.platformLinux')
+    case 'win32':
+      return t(locale, 'fleet.platformWin32')
+    case 'other':
+      return t(locale, 'fleet.platformOther')
+    default:
+      return ''
+  }
+}
+
 function FleetCard({ locale }: { locale: Locale }) {
   const tokenSet = read(hasToken)
   const host = read(savedRelayHost)
@@ -584,6 +855,7 @@ function FleetCard({ locale }: { locale: Locale }) {
   const isLoading = read(fleetLoading)
   const copyTarget = read(selectedEndpoint)
   const configured = tokenSet && Boolean(host)
+  const auto = read(fleetAutoRefresh)
 
   return (
     <Card title={t(locale, 'card.fleet.title')} description={t(locale, 'card.fleet.desc')}>
@@ -622,6 +894,16 @@ function FleetCard({ locale }: { locale: Locale }) {
           </Button>
         </Row>
 
+        <Switch
+          label={t(locale, 'fleet.autoRefresh')}
+          checked={auto}
+          disabled={!configured}
+          onChange={(v) => {
+            set(fleetAutoRefresh, v)
+            syncFleetAutoRefresh(v)
+          }}
+        />
+
         {!configured ? null : isLoading && !snapshot ? (
           <Spinner label={t(locale, 'fleet.loading')} />
         ) : snapshot && !snapshot.ok && snapshot.serverUpgradeRequired ? (
@@ -645,6 +927,7 @@ function FleetCard({ locale }: { locale: Locale }) {
               const ep =
                 node.endpoint ?? clientEndpointFor({ relayHost: host, serverId: node.serverId })
               const connectedMs = Math.max(0, snapshot.serverTime - node.connectedAt)
+              const plat = platformLabel(locale, node.meta?.platform)
               return (
                 <Box
                   key={node.serverId}
@@ -661,6 +944,15 @@ function FleetCard({ locale }: { locale: Locale }) {
                       {isLocal ? (
                         <Badge tone="accent">{t(locale, 'fleet.thisMachine')}</Badge>
                       ) : null}
+                      {plat ? <Badge tone="neutral">{plat}</Badge> : null}
+                      {node.meta?.version ? (
+                        <Badge tone="neutral">v{node.meta.version}</Badge>
+                      ) : null}
+                      {node.meta?.mode === 'headless' ? (
+                        <Badge tone="warning">{t(locale, 'fleet.modeHeadless')}</Badge>
+                      ) : node.meta?.mode === 'plugin' ? (
+                        <Badge tone="accent">{t(locale, 'fleet.modePlugin')}</Badge>
+                      ) : null}
                     </Row>
                     <Badge tone={node.activeSessions > 0 ? 'success' : 'neutral'}>
                       {formatSessionCount(node.activeSessions, locale)}
@@ -671,6 +963,12 @@ function FleetCard({ locale }: { locale: Locale }) {
                       duration: formatDuration(connectedMs, locale)
                     })}
                   </Text>
+                  <Row gap="xs" align="center" wrap>
+                    <Text size="xs" muted>
+                      {t(locale, 'fleet.lastSeen')}
+                    </Text>
+                    <RelativeTime at={node.lastSeenAt} format="short" muted />
+                  </Row>
                   {ep ? (
                     <Row justify="between" align="center" wrap gap="xs">
                       <Code>{ep}</Code>

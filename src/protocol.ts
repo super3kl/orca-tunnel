@@ -36,12 +36,40 @@ export type RelayConfig = {
   locale?: Locale
 }
 
+export const PLUGIN_VERSION = '0.3.0'
+
+export type BridgeNodeMeta = {
+  platform?: 'darwin' | 'linux' | 'win32' | 'other'
+  version?: string
+  mode?: 'plugin' | 'headless'
+}
+
 export type FleetServerNode = {
   serverId: string
   connectedAt: number
   lastSeenAt: number
   activeSessions: number
   endpoint: string | null
+  meta?: BridgeNodeMeta
+}
+
+export type DiagnoseStatus = 'ok' | 'warn' | 'fail' | 'skip'
+
+export type DiagnoseItem = {
+  id: 'config' | 'health' | 'auth' | 'localOrca'
+  status: DiagnoseStatus
+  messageCode: MessageKey
+  messageParams?: ErrorParams
+  detail?: string
+  latencyMs?: number
+  remoteVersion?: string
+}
+
+export type DiagnoseResult = {
+  ok: boolean
+  checkedAt: number
+  items: DiagnoseItem[]
+  pluginVersion: string
 }
 
 export type FleetSnapshot = {
@@ -92,6 +120,10 @@ export type PairingResult = {
   ok: true
   pairingUrl: string
   endpoint: string
+  /** Plugin-relative SVG path for `<Image src>` (never a remote/data URL). */
+  qrAsset?: string
+  qrVersion?: number
+  qrErrorCode?: MessageKey
 } | {
   ok: false
   error: string
@@ -99,6 +131,15 @@ export type PairingResult = {
   errorParams?: ErrorParams
   errorDetail?: string
 }
+
+export type PrepareQrResult =
+  | { ok: true; src: string; version: number; size: number }
+  | {
+      ok: false
+      errorCode: MessageKey
+      maxBytes?: number
+      inputBytes?: number
+    }
 
 export type RelayAuthority =
   | { ok: true; host: string; hostname: string; port: number | null }
@@ -314,6 +355,88 @@ export function fleetApiUrlFor(
   return `${scheme}://${auth.host}/api/servers`
 }
 
+/** Public health URL (same scheme rules as fleet API). */
+export function healthUrlFor(
+  config: Pick<RelayConfig, 'relayHost' | 'allowInsecureLoopback'>
+): string {
+  const auth = parseRelayAuthority(config.relayHost)
+  if (!auth.ok) throw new Error(auth.error)
+  const loopback = isLoopbackHostname(auth.hostname)
+  const allowInsecure = Boolean(config.allowInsecureLoopback) && loopback
+  const scheme = allowInsecure ? 'http' : 'https'
+  return `${scheme}://${auth.host}/health`
+}
+
+/**
+ * Defense-in-depth URL guard for /health (same TLS rules as fleet).
+ */
+export function assertHealthUrl(url: string, allowInsecureLoopback = false): string {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new Error('Invalid health URL')
+  }
+  if (parsed.protocol === 'http:') {
+    if (!isLoopbackHostname(parsed.hostname)) {
+      throw new Error('Plaintext http:// is only allowed for loopback hosts')
+    }
+    if (!allowInsecureLoopback) {
+      throw new Error('allowInsecureLoopback is required for http:// loopback')
+    }
+  } else if (parsed.protocol !== 'https:') {
+    throw new Error('Health URL must use https:// (or http:// loopback in tests)')
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Health URL must not contain credentials')
+  }
+  if (parsed.search || parsed.hash || url.includes('token=')) {
+    throw new Error('Health URL must not contain query, fragment, or token')
+  }
+  if (parsed.pathname !== '/health') {
+    throw new Error('Health URL path must be /health')
+  }
+  return parsed.toString()
+}
+
+/** Compare dotted plugin/server versions; returns -1/0/1; non-semver → null. */
+export function compareVersions(a: string, b: string): number | null {
+  const parse = (v: string): number[] | null => {
+    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v.trim())
+    if (!m) return null
+    return [Number(m[1]), Number(m[2]), Number(m[3])]
+  }
+  const pa = parse(a)
+  const pb = parse(b)
+  if (!pa || !pb) return null
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] < pb[i]) return -1
+    if (pa[i] > pb[i]) return 1
+  }
+  return 0
+}
+
+export function sanitizeFleetMeta(raw: unknown): BridgeNodeMeta | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const src = raw as Record<string, unknown>
+  const out: BridgeNodeMeta = {}
+  if (
+    src.platform === 'darwin' ||
+    src.platform === 'linux' ||
+    src.platform === 'win32' ||
+    src.platform === 'other'
+  ) {
+    out.platform = src.platform
+  }
+  if (typeof src.version === 'string' && /^[0-9A-Za-z.+-]{1,32}$/.test(src.version)) {
+    out.version = src.version
+  }
+  if (src.mode === 'plugin' || src.mode === 'headless') {
+    out.mode = src.mode
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 /**
  * Defense-in-depth URL guard before attaching `Authorization: Bearer` headers.
  * Never permits plaintext `http://` to any non-loopback host.
@@ -464,6 +587,11 @@ declare module 'orca' {
     }
     'orcaTunnel.clearLogs': { output: BridgeState }
     'orcaTunnel.fetchFleet': { output: FleetResult }
+    'orcaTunnel.diagnose': { output: DiagnoseResult }
+    'orcaTunnel.prepareQr': {
+      input: { text: string }
+      output: PrepareQrResult
+    }
   }
 
   interface PluginPanelEvents {

@@ -2,7 +2,10 @@
  * Orca trusted-worker entry: secrets, storage, settings, status bar, commands, RPCs.
  */
 import { execFile } from 'node:child_process'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { BridgeClient } from './bridge-client.ts'
@@ -15,25 +18,60 @@ import {
   type MessageKey
 } from './i18n.ts'
 import { redactSecrets, rewritePairingEndpoint } from './pairing.ts'
+import { createConnection } from 'node:net'
 import {
   assertFleetApiUrl,
+  assertHealthUrl,
   clientEndpointFor,
+  compareVersions,
   fleetApiUrlFor,
+  healthUrlFor,
+  isLoopbackHostname,
   localizeBridgeState,
   localizeFleetResult,
   normalizeConfig,
+  parseRelayAuthority,
+  PLUGIN_VERSION,
+  sanitizeFleetMeta,
   SECRET_KEYS,
   statusLabel,
   STORAGE_KEYS,
   suggestServerId,
   type BridgeState,
+  type DiagnoseItem,
+  type DiagnoseResult,
   type FleetErrorResult,
   type FleetResult,
   type FleetServerNode,
   type FleetSnapshot,
   type RelayConfig
 } from './protocol.ts'
+import { encodeQr } from './qr.ts'
 import { validateServerId, validateToken } from './wire.mjs'
+
+const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const QR_ASSET_REL = 'assets/qr-latest.svg'
+const QR_ASSET_ABS = join(PLUGIN_ROOT, QR_ASSET_REL)
+
+async function prepareQrAsset(text: string): Promise<import('./protocol.ts').PrepareQrResult> {
+  const encoded = encodeQr(typeof text === 'string' ? text : '')
+  if (!encoded.ok) {
+    return {
+      ok: false,
+      errorCode: encoded.errorCode,
+      maxBytes: encoded.maxBytes,
+      inputBytes: encoded.inputBytes
+    }
+  }
+  await mkdir(dirname(QR_ASSET_ABS), { recursive: true })
+  await writeFile(QR_ASSET_ABS, encoded.svg, 'utf8')
+  return {
+    ok: true,
+    src: QR_ASSET_REL,
+    version: encoded.version,
+    size: encoded.size
+  }
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -92,6 +130,8 @@ function invalidateFleetState(): void {
   fleetReqSeq++
   lastFleet = null
   abortActiveFleetRequests()
+  diagnoseReqSeq++
+  abortActiveDiagnoseRequests()
 }
 
 /** Inject CLI / test doubles before `activate` / `mountWorker`. Cleared by `deactivate`. */
@@ -401,12 +441,14 @@ function parseFleetPayload(
     ) {
       return null
     }
+    const meta = sanitizeFleetMeta(rec.meta)
     servers.push({
       serverId: rec.serverId,
       connectedAt: rec.connectedAt,
       lastSeenAt: rec.lastSeenAt,
       activeSessions: rec.activeSessions,
-      endpoint: clientEndpointFor({ relayHost, serverId: rec.serverId })
+      endpoint: clientEndpointFor({ relayHost, serverId: rec.serverId }),
+      ...(meta ? { meta } : {})
     })
   }
   servers.sort((a, b) => (a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0))
@@ -418,6 +460,345 @@ function parseFleetPayload(
     servers,
     fetchedAt
   }
+}
+
+const DIAGNOSE_TIMEOUT_MS = 8_000
+const DIAGNOSE_MAX_BODY_BYTES = 64 * 1024
+let diagnoseReqSeq = 0
+const activeDiagnoseControllers = new Set<AbortController>()
+
+function abortActiveDiagnoseRequests(): void {
+  for (const controller of [...activeDiagnoseControllers]) {
+    try {
+      if (!controller.signal.aborted) controller.abort()
+    } catch {
+      // ignore
+    }
+  }
+  activeDiagnoseControllers.clear()
+}
+
+async function probeLocalOrcaPort(port: number): Promise<{ ok: boolean; detail?: string }> {
+  return await new Promise((resolve) => {
+    let settled = false
+    const socket = createConnection({ host: '127.0.0.1', port })
+    const finish = (ok: boolean, detail?: string) => {
+      if (settled) return
+      settled = true
+      try {
+        socket.removeAllListeners()
+        socket.destroy()
+      } catch {
+        // ignore
+      }
+      resolve(ok ? { ok: true } : { ok: false, detail })
+    }
+    const timer = setTimeout(() => finish(false, 'timeout'), 1500)
+    if (typeof timer.unref === 'function') timer.unref()
+    socket.once('connect', () => {
+      clearTimeout(timer)
+      finish(true)
+    })
+    socket.once('error', (err) => {
+      clearTimeout(timer)
+      finish(false, redactSecrets(err.message, [token]).slice(0, 120))
+    })
+  })
+}
+
+async function runDiagnose(gen: number): Promise<DiagnoseResult> {
+  const reqSeq = ++diagnoseReqSeq
+  abortActiveDiagnoseRequests()
+  const checkedAt = Date.now()
+  const snapshotConfig = { ...config }
+  const snapshotToken = token
+  const items: DiagnoseItem[] = []
+
+  const isCurrent = (): boolean =>
+    !disposed && gen === activationGen && reqSeq === diagnoseReqSeq
+
+  // 1) config
+  if (!snapshotConfig.relayHost || !snapshotConfig.serverId || !snapshotToken) {
+    items.push({
+      id: 'config',
+      status: 'fail',
+      messageCode: 'diagnose.configIncomplete'
+    })
+  } else {
+    const auth = parseRelayAuthority(snapshotConfig.relayHost)
+    if (!auth.ok) {
+      items.push({
+        id: 'config',
+        status: 'fail',
+        messageCode: 'diagnose.configInvalidHost'
+      })
+    } else {
+      const loopback = isLoopbackHostname(auth.hostname)
+      if (!loopback && Boolean(snapshotConfig.allowInsecureLoopback)) {
+        items.push({
+          id: 'config',
+          status: 'warn',
+          messageCode: 'diagnose.configInsecureIgnored'
+        })
+      } else {
+        // Non-loopback always uses https/wss via URL builders — config is complete.
+        void loopback
+        items.push({
+          id: 'config',
+          status: 'ok',
+          messageCode: 'diagnose.configOk'
+        })
+      }
+    }
+  }
+
+  const configOk = items[0]?.status === 'ok' || items[0]?.status === 'warn'
+  let remoteVersion: string | undefined
+
+  // 2) health
+  if (!configOk || !snapshotConfig.relayHost) {
+    items.push({
+      id: 'health',
+      status: 'skip',
+      messageCode: 'diagnose.skipped'
+    })
+  } else {
+    const controller = new AbortController()
+    activeDiagnoseControllers.add(controller)
+    const timer = setTimeout(() => controller.abort(), DIAGNOSE_TIMEOUT_MS)
+    if (typeof timer.unref === 'function') timer.unref()
+    let resRef: Response | null = null
+    try {
+      const url = assertHealthUrl(
+        healthUrlFor(snapshotConfig),
+        Boolean(snapshotConfig.allowInsecureLoopback)
+      )
+      const fetchImpl = workerOptions.fetchImpl ?? globalThis.fetch
+      const started = Date.now()
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        redirect: 'manual',
+        signal: controller.signal
+      })
+      resRef = res
+      const latencyMs = Date.now() - started
+      if (!isCurrent()) {
+        await disposeResponseAndAbort(res, controller)
+        return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+      }
+      if (res.status >= 300 && res.status < 400) {
+        await disposeResponseAndAbort(res, controller)
+        items.push({
+          id: 'health',
+          status: 'fail',
+          messageCode: 'diagnose.healthRedirect',
+          messageParams: { status: res.status },
+          latencyMs
+        })
+      } else if (!res.ok) {
+        await disposeResponseAndAbort(res, controller)
+        items.push({
+          id: 'health',
+          status: 'fail',
+          messageCode: 'diagnose.healthHttp',
+          messageParams: { status: res.status },
+          latencyMs
+        })
+      } else {
+        const bodyRead = await readResponseTextBounded(
+          res,
+          DIAGNOSE_MAX_BODY_BYTES,
+          controller,
+          isCurrent
+        )
+        if (!bodyRead.ok) {
+          items.push({
+            id: 'health',
+            status: 'fail',
+            messageCode:
+              bodyRead.reason === 'too_large' ? 'diagnose.healthTooLarge' : 'diagnose.skipped',
+            latencyMs
+          })
+        } else {
+          let version: string | undefined
+          try {
+            const parsed = JSON.parse(bodyRead.text) as { version?: unknown }
+            if (typeof parsed.version === 'string') version = parsed.version
+          } catch {
+            // ignore parse — connectivity still ok
+          }
+          remoteVersion = version
+          const cmp =
+            version != null ? compareVersions(version, PLUGIN_VERSION) : null
+          if (cmp != null && cmp < 0) {
+            items.push({
+              id: 'health',
+              status: 'warn',
+              messageCode: 'diagnose.healthVersionLow',
+              messageParams: { remote: version!, local: PLUGIN_VERSION },
+              latencyMs,
+              remoteVersion: version
+            })
+          } else if (version) {
+            items.push({
+              id: 'health',
+              status: 'ok',
+              messageCode: 'diagnose.healthOk',
+              messageParams: { remote: version, local: PLUGIN_VERSION },
+              latencyMs,
+              remoteVersion: version
+            })
+          } else {
+            items.push({
+              id: 'health',
+              status: 'ok',
+              messageCode: 'diagnose.healthOkNoVersion',
+              latencyMs
+            })
+          }
+        }
+      }
+    } catch (err) {
+      const wasAborted =
+        controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')
+      await disposeResponseAndAbort(resRef, controller)
+      if (!isCurrent()) {
+        return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+      }
+      const raw = err instanceof Error ? err.message : String(err)
+      const detail = redactSecrets(raw, [snapshotToken]).replace(/\s+/g, ' ').trim()
+      items.push({
+        id: 'health',
+        status: 'fail',
+        messageCode: wasAborted ? 'diagnose.healthTimeout' : 'diagnose.healthNetwork',
+        ...(detail ? { detail } : {})
+      })
+    } finally {
+      clearTimeout(timer)
+      activeDiagnoseControllers.delete(controller)
+    }
+  }
+
+  // 3) auth (/api/servers)
+  if (!configOk || !snapshotToken || !snapshotConfig.relayHost) {
+    items.push({
+      id: 'auth',
+      status: 'skip',
+      messageCode: 'diagnose.skipped'
+    })
+  } else {
+    const controller = new AbortController()
+    activeDiagnoseControllers.add(controller)
+    const timer = setTimeout(() => controller.abort(), DIAGNOSE_TIMEOUT_MS)
+    if (typeof timer.unref === 'function') timer.unref()
+    let resRef: Response | null = null
+    try {
+      const url = assertFleetApiUrl(
+        fleetApiUrlFor(snapshotConfig),
+        Boolean(snapshotConfig.allowInsecureLoopback)
+      )
+      const fetchImpl = workerOptions.fetchImpl ?? globalThis.fetch
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${snapshotToken}`,
+          Accept: 'application/json'
+        },
+        redirect: 'manual',
+        signal: controller.signal
+      })
+      resRef = res
+      await disposeResponseAndAbort(res, controller)
+      if (!isCurrent()) {
+        return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+      }
+      if (res.status === 200) {
+        items.push({ id: 'auth', status: 'ok', messageCode: 'diagnose.authOk' })
+      } else if (res.status === 401 || res.status === 403) {
+        items.push({
+          id: 'auth',
+          status: 'fail',
+          messageCode: 'diagnose.authUnauthorized',
+          messageParams: { status: res.status }
+        })
+      } else if (res.status === 404) {
+        items.push({
+          id: 'auth',
+          status: 'warn',
+          messageCode: 'diagnose.authLegacy',
+          messageParams: { status: 404 }
+        })
+      } else if (res.status >= 300 && res.status < 400) {
+        items.push({
+          id: 'auth',
+          status: 'fail',
+          messageCode: 'diagnose.authRedirect',
+          messageParams: { status: res.status }
+        })
+      } else {
+        items.push({
+          id: 'auth',
+          status: 'fail',
+          messageCode: 'diagnose.authHttp',
+          messageParams: { status: res.status }
+        })
+      }
+    } catch (err) {
+      const wasAborted =
+        controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')
+      await disposeResponseAndAbort(resRef, controller)
+      if (!isCurrent()) {
+        return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+      }
+      const raw = err instanceof Error ? err.message : String(err)
+      const detail = redactSecrets(raw, [snapshotToken]).replace(/\s+/g, ' ').trim()
+      items.push({
+        id: 'auth',
+        status: 'fail',
+        messageCode: wasAborted ? 'diagnose.authTimeout' : 'diagnose.authNetwork',
+        ...(detail ? { detail } : {})
+      })
+    } finally {
+      clearTimeout(timer)
+      activeDiagnoseControllers.delete(controller)
+    }
+  }
+
+  // 4) localOrca TCP probe
+  const port = snapshotConfig.localOrcaPort
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    items.push({
+      id: 'localOrca',
+      status: 'fail',
+      messageCode: 'diagnose.localPortInvalid'
+    })
+  } else {
+    const probe = await probeLocalOrcaPort(port)
+    if (!isCurrent()) {
+      return { ok: false, checkedAt, items, pluginVersion: PLUGIN_VERSION }
+    }
+    if (probe.ok) {
+      items.push({
+        id: 'localOrca',
+        status: 'ok',
+        messageCode: 'diagnose.localOk',
+        messageParams: { port }
+      })
+    } else {
+      items.push({
+        id: 'localOrca',
+        status: 'warn',
+        messageCode: 'diagnose.localUnreachable',
+        messageParams: { port },
+        ...(probe.detail ? { detail: probe.detail } : {})
+      })
+    }
+  }
+
+  const ok = items.every((it) => it.status === 'ok' || it.status === 'skip' || it.status === 'warn')
+  void remoteVersion
+  return { ok, checkedAt, items, pluginVersion: PLUGIN_VERSION }
 }
 
 async function fetchFleetSnapshot(gen: number): Promise<FleetResult> {
@@ -953,7 +1334,15 @@ export default async function activate(
           ...(rewritten.errorDetail ? { errorDetail: rewritten.errorDetail } : {})
         }
       }
-      return { ok: true as const, pairingUrl: rewritten.pairingUrl, endpoint: rewritten.endpoint }
+      const qr = await prepareQrAsset(rewritten.pairingUrl)
+      return {
+        ok: true as const,
+        pairingUrl: rewritten.pairingUrl,
+        endpoint: rewritten.endpoint,
+        ...(qr.ok
+          ? { qrAsset: qr.src, qrVersion: qr.version }
+          : { qrErrorCode: qr.errorCode })
+      }
     } catch (err) {
       const detail = redactSecrets(err instanceof Error ? err.message : String(err), [token])
         .replace(/\s+/g, ' ')
@@ -995,7 +1384,15 @@ export default async function activate(
         ...(rewritten.errorDetail ? { errorDetail: rewritten.errorDetail } : {})
       }
     }
-    return { ok: true as const, pairingUrl: rewritten.pairingUrl, endpoint: rewritten.endpoint }
+    const qr = await prepareQrAsset(rewritten.pairingUrl)
+    return {
+      ok: true as const,
+      pairingUrl: rewritten.pairingUrl,
+      endpoint: rewritten.endpoint,
+      ...(qr.ok
+        ? { qrAsset: qr.src, qrVersion: qr.version }
+        : { qrErrorCode: qr.errorCode })
+    }
   })
 
   orca.panels.handle('orcaTunnel.clearLogs', async () => {
@@ -1004,6 +1401,12 @@ export default async function activate(
   })
 
   orca.panels.handle('orcaTunnel.fetchFleet', async () => fetchFleetSnapshot(gen))
+
+  orca.panels.handle('orcaTunnel.diagnose', async () => runDiagnose(gen))
+
+  orca.panels.handle('orcaTunnel.prepareQr', async (input) =>
+    prepareQrAsset(typeof input?.text === 'string' ? input.text : '')
+  )
 
   // Fenced autoConnect: deactivate during activation must not spawn a bridge afterwards.
   if (config.autoConnect && token && config.relayHost) {

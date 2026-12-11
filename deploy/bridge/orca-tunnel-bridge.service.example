@@ -1,0 +1,20 @@
+[Unit]
+Description=Orca Tunnel headless bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/orca-tunnel/orca-tunnel-bridge.env
+WorkingDirectory=/opt/orca-tunnel
+ExecStart=/usr/bin/node /opt/orca-tunnel/deploy/bridge/bridge-daemon.mjs
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/orca-tunnel
+
+[Install]
+WantedBy=multi-user.target

@@ -101,6 +101,59 @@ test('auth success returns auth_ok', async () => {
   })
 })
 
+test('v0.3 auth meta is sanitized and exposed on /api/servers; invalid meta ignored', async () => {
+  await withServer({}, async (_relay, addr, track) => {
+    const ws = await openWs(`ws://${addr.host}:${addr.port}/_bridge`, track)
+    ws.send(
+      JSON.stringify({
+        type: 'auth',
+        v: 1,
+        token: TOKEN,
+        serverId: SERVER_ID,
+        meta: {
+          platform: 'linux',
+          version: '0.3.0',
+          mode: 'headless',
+          extra: 'drop-me',
+          versionEvil: 'bad version with spaces'
+        }
+      })
+    )
+    await onceMessage(ws)
+
+    const res = await fetch(`http://${addr.host}:${addr.port}/api/servers`, {
+      headers: { Authorization: `Bearer ${TOKEN}` }
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.servers.length, 1)
+    assert.deepEqual(body.servers[0].meta, {
+      platform: 'linux',
+      version: '0.3.0',
+      mode: 'headless'
+    })
+
+    const health = await fetch(`http://${addr.host}:${addr.port}/health`)
+    const healthBody = await health.json()
+    assert.deepEqual(healthBody, { ok: true, version: '0.3.0' })
+    assert.equal('servers' in healthBody, false)
+
+    // Legacy bridge without meta still works
+    const ws2 = await openWs(`ws://${addr.host}:${addr.port}/_bridge`, track)
+    ws2.send(JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: 'machine-b' }))
+    await onceMessage(ws2)
+    const res2 = await fetch(`http://${addr.host}:${addr.port}/api/servers`, {
+      headers: { Authorization: `Bearer ${TOKEN}` }
+    })
+    const body2 = await res2.json()
+    const legacy = body2.servers.find((s) => s.serverId === 'machine-b')
+    assert.ok(legacy)
+    assert.equal(legacy.meta, undefined)
+    ws.close()
+    ws2.close()
+  })
+})
+
 test('wrong token closes with 4001', async () => {
   await withServer({}, async (_relay, addr, track) => {
     const ws = await openWs(`ws://${addr.host}:${addr.port}/_bridge`, track)
@@ -295,7 +348,7 @@ test('/health privacy — no bridges, serverIds, or tokens', async () => {
     const res = await fetch(`http://${addr.host}:${addr.port}/health`)
     assert.equal(res.status, 200)
     const body = await res.json()
-    assert.deepEqual(body, { ok: true, version: '0.2.0' })
+    assert.deepEqual(body, { ok: true, version: '0.3.0' })
     const text = JSON.stringify(body)
     assert.equal(text.includes(TOKEN), false)
     assert.equal(text.includes(SERVER_ID), false)
@@ -441,7 +494,7 @@ test('GET /api/servers lists sorted online nodes with connectedAt, lastSeenAt, a
     // /health still exposes zero serverIds while bridges are connected
     const healthRes = await fetch(`http://${addr.host}:${addr.port}/health`)
     const healthBody = await healthRes.json()
-    assert.deepEqual(healthBody, { ok: true, version: '0.2.0' })
+    assert.deepEqual(healthBody, { ok: true, version: '0.3.0' })
     const healthText = JSON.stringify(healthBody)
     assert.equal(healthText.includes('alpha-node'), false)
     assert.equal(healthText.includes('mid-node'), false)

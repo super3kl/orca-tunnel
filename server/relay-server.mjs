@@ -21,7 +21,7 @@ import {
   WIRE_VERSION
 } from '../src/wire.mjs'
 
-const VERSION = '0.2.0'
+const VERSION = '0.3.0'
 
 /**
  * @typedef {object} RelayServerOptions
@@ -103,9 +103,39 @@ export function createRelayServer(options) {
   const heartbeatMs = options.heartbeatMs ?? 20_000
   const log = options.log ?? ((msg) => console.error(`[orca-tunnel] ${msg}`))
 
-  /** @type {Map<string, { ws: import('ws').WebSocket, sessions: Map<string, import('ws').WebSocket>, alive: boolean, connectedAt: number, lastSeenAt: number }>} */
+  /**
+   * @typedef {{ platform?: 'darwin'|'linux'|'win32'|'other', version?: string, mode?: 'plugin'|'headless' }} BridgeMeta
+   * @type {Map<string, { ws: import('ws').WebSocket, sessions: Map<string, import('ws').WebSocket>, alive: boolean, connectedAt: number, lastSeenAt: number, meta?: BridgeMeta }>}
+   */
   const bridges = new Map()
   let startedAt = Date.now()
+
+  /**
+   * Optional read-only bridge meta: whitelist + length checks; invalid values ignored.
+   * @param {unknown} raw
+   * @returns {BridgeMeta | undefined}
+   */
+  function sanitizeBridgeMeta(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+    const src = /** @type {Record<string, unknown>} */ (raw)
+    /** @type {BridgeMeta} */
+    const out = {}
+    if (
+      src.platform === 'darwin' ||
+      src.platform === 'linux' ||
+      src.platform === 'win32' ||
+      src.platform === 'other'
+    ) {
+      out.platform = src.platform
+    }
+    if (typeof src.version === 'string' && /^[0-9A-Za-z.+-]{1,32}$/.test(src.version)) {
+      out.version = src.version
+    }
+    if (src.mode === 'plugin' || src.mode === 'headless') {
+      out.mode = src.mode
+    }
+    return Object.keys(out).length > 0 ? out : undefined
+  }
 
   const server = http.createServer((req, res) => {
     const pathname = parseRequestPathname(req.url)
@@ -142,12 +172,15 @@ export function createRelayServer(options) {
       const servers = []
       for (const [id, entry] of bridges) {
         if (entry.ws.readyState !== 1) continue
-        servers.push({
+        /** @type {Record<string, unknown>} */
+        const node = {
           serverId: id,
           connectedAt: entry.connectedAt,
           lastSeenAt: entry.lastSeenAt,
           activeSessions: entry.sessions.size
-        })
+        }
+        if (entry.meta) node.meta = entry.meta
+        servers.push(node)
       }
       servers.sort((a, b) => (a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0))
       res.writeHead(200, baseHeaders)
@@ -270,6 +303,7 @@ export function createRelayServer(options) {
         clearTimeout(authTimer)
         authenticated = true
         serverId = msg.serverId
+        const meta = sanitizeBridgeMeta(msg.meta)
 
         const previous = bridges.get(serverId)
         if (previous && previous.ws !== ws) {
@@ -287,7 +321,8 @@ export function createRelayServer(options) {
           sessions: new Map(),
           alive: true,
           connectedAt: now,
-          lastSeenAt: now
+          lastSeenAt: now,
+          ...(meta ? { meta } : {})
         })
         try {
           ws.send(

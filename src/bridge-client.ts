@@ -696,12 +696,23 @@ export class BridgeClient {
       ws.onopen = () => {
         if (gen !== this.opGen || this.bridge !== ws) return
         try {
+          const platform =
+            process.platform === 'darwin' ||
+            process.platform === 'linux' ||
+            process.platform === 'win32'
+              ? process.platform
+              : 'other'
           ws.send(
             JSON.stringify({
               type: 'auth',
               v: 1,
               token: this.token,
-              serverId: this.config.serverId
+              serverId: this.config.serverId,
+              meta: {
+                platform,
+                version: '0.3.0',
+                mode: 'plugin'
+              }
             })
           )
         } catch (err) {
