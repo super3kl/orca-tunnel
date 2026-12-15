@@ -22,6 +22,7 @@ import {
 } from '../src/wire.mjs'
 
 const VERSION = '0.3.1'
+const HEARTBEAT_CLOSE_GRACE_MS = 1000
 
 /**
  * @typedef {object} RelayServerOptions
@@ -519,18 +520,42 @@ export function createRelayServer(options) {
   }
 
   // WS-level ping/pong liveness sweep
+  const heartbeatClosing = new Set()
+
+  function closeHeartbeatSocket(ws, code, reason) {
+    heartbeatClosing.add(ws)
+    const timer = setTimeout(() => ws.terminate(), HEARTBEAT_CLOSE_GRACE_MS)
+    timer.unref?.()
+    ws.once('close', () => {
+      clearTimeout(timer)
+      heartbeatClosing.delete(ws)
+    })
+    closeWs(ws, code, reason)
+  }
+
+  function retireBridge(id, entry, reason) {
+    if (bridges.get(id) !== entry) return
+    bridges.delete(id)
+    for (const client of entry.sessions.values()) {
+      closeHeartbeatSocket(client, CLOSE.TRY_AGAIN_LATER, 'bridge unavailable')
+    }
+    entry.sessions.clear()
+    closeHeartbeatSocket(entry.ws, CLOSE.GOING_AWAY, reason)
+  }
+
   const sweep = setInterval(() => {
     for (const [id, entry] of bridges) {
+      if (entry.ws.readyState !== 1) continue
       if (!entry.alive) {
+        retireBridge(id, entry, 'heartbeat miss')
         log(`bridge heartbeat miss serverId=${id}`)
-        closeWs(entry.ws, CLOSE.GOING_AWAY, 'heartbeat miss')
         continue
       }
       entry.alive = false
       try {
         entry.ws.ping()
       } catch {
-        closeWs(entry.ws, CLOSE.GOING_AWAY, 'ping failed')
+        retireBridge(id, entry, 'ping failed')
       }
     }
   }, heartbeatMs)
@@ -565,6 +590,7 @@ export function createRelayServer(options) {
 
   async function close() {
     clearInterval(sweep)
+    for (const ws of heartbeatClosing) ws.terminate()
     for (const [, entry] of bridges) {
       for (const [, client] of entry.sessions) {
         try {

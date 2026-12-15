@@ -80,9 +80,9 @@ function onceClose(ws, timeoutMs = 3000) {
   })
 }
 
-function openWs(url, track = (ws) => ws) {
+function openWs(url, track = (ws) => ws, options) {
   return new Promise((resolve, reject) => {
-    const ws = track(new WebSocket(url))
+    const ws = track(new WebSocket(url, options))
     ws.once('open', () => resolve(ws))
     ws.once('error', reject)
   })
@@ -325,6 +325,93 @@ test('bridge drop closes clients with 1013', async () => {
     bridge.close()
     const { code } = await closed
     assert.equal(code, CLOSE.TRY_AGAIN_LATER)
+  })
+})
+
+test('heartbeat miss notifies clients before reclaiming blackholed sockets and isolates a replacement', async () => {
+  let missedAt
+  await withServer({
+    heartbeatMs: 300,
+    log: (message) => {
+      if (message.startsWith('bridge heartbeat miss ')) missedAt = performance.now()
+    }
+  }, async (relay, addr, track) => {
+    const url = `ws://${addr.host}:${addr.port}`
+    const bridge = await openWs(`${url}/_bridge`, track)
+    const auth = JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: SERVER_ID })
+    bridge.send(auth)
+    await onceMessage(bridge)
+    const previous = relay._bridges.get(SERVER_ID)
+
+    const clientOpen = onceMessage(bridge)
+    const client = await openWs(`${url}/s/${SERVER_ID}`, track)
+    await clientOpen
+    const stalledOpen = onceMessage(bridge)
+    const stalledClient = await openWs(`${url}/s/${SERVER_ID}`, track)
+    const stalledId = decodeEnvelope((await stalledOpen).data).header.connectionId
+    const stalledSocket = previous.sessions.get(stalledId)
+
+    const clientClosed = onceClose(client, 2000)
+    stalledClient.pause()
+    bridge.pause()
+    assert.deepEqual(await clientClosed, { code: CLOSE.TRY_AGAIN_LATER, reason: 'bridge unavailable' })
+    assert.ok(performance.now() - missedAt < 500, 'the client waited for the old bridge to close')
+    assert.equal(relay._bridges.has(SERVER_ID), false)
+    assert.equal(previous.sessions.size, 0)
+    assert.equal(previous.ws.readyState, WebSocket.CLOSING)
+    assert.equal(stalledSocket.readyState, WebSocket.CLOSING)
+    await assert.rejects(openWs(`${url}/s/${SERVER_ID}`, track), /503/)
+
+    const replacement = await openWs(`${url}/_bridge`, track)
+    replacement.send(auth)
+    assert.equal(JSON.parse((await onceMessage(replacement)).data).type, 'auth_ok')
+    assert.equal(previous.ws.readyState, WebSocket.CLOSING)
+    const current = relay._bridges.get(SERVER_ID)
+    const opened = onceMessage(replacement)
+    const newClient = await openWs(`${url}/s/${SERVER_ID}`, track)
+    const { connectionId } = decodeEnvelope((await opened).data).header
+    previous.ws.emit('message', encodeEnvelope({
+      v: WIRE_VERSION,
+      type: 'close',
+      connectionId,
+      code: CLOSE.NORMAL
+    }), true)
+
+    for (const ws of [previous.ws, stalledSocket]) {
+      if (ws.readyState !== WebSocket.CLOSED) await onceClose(ws, 2000)
+    }
+    assert.ok(performance.now() - missedAt < 2000, 'old sockets outlived the close grace')
+    assert.equal(relay._bridges.get(SERVER_ID), current)
+    assert.equal(current.sessions.has(connectionId), true)
+    const received = onceMessage(newClient)
+    replacement.send(encodeEnvelope(
+      { v: WIRE_VERSION, type: 'data', connectionId, opcode: 'text' },
+      Buffer.from('replacement session')
+    ))
+    assert.equal((await received).data.toString(), 'replacement session')
+  })
+})
+
+test('heartbeat close preserves 1001 and relay shutdown releases peers still in close grace', async () => {
+  await withServer({ heartbeatMs: 100 }, async (relay, addr, track) => {
+    const url = `ws://${addr.host}:${addr.port}`
+    const bridge = await openWs(`${url}/_bridge`, track, { autoPong: false })
+    bridge.send(JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: SERVER_ID }))
+    await onceMessage(bridge)
+    const entry = relay._bridges.get(SERVER_ID)
+    const opened = onceMessage(bridge)
+    const client = await openWs(`${url}/s/${SERVER_ID}`, track)
+    const { connectionId } = decodeEnvelope((await opened).data).header
+    const stalledSocket = entry.sessions.get(connectionId)
+    client.pause()
+
+    assert.deepEqual(await onceClose(bridge), { code: CLOSE.GOING_AWAY, reason: 'heartbeat miss' })
+    assert.equal(stalledSocket.readyState, WebSocket.CLOSING)
+    const started = performance.now()
+    const closed = onceClose(stalledSocket)
+    await relay.close()
+    await closed
+    assert.ok(performance.now() - started < 500, 'relay shutdown waited for heartbeat close grace')
   })
 })
 
