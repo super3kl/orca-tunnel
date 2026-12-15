@@ -89,7 +89,7 @@ orca plugin update super3kl.orca-tunnel
 # `orca plugin update --all` refreshes every installed plugin (not just this one).
 ```
 
-In the **Orca Tunnel** panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the Bearer token, then **Connect**. Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link into rewrite pairing. Toggle **EN / 中文** anytime; run **Diagnose** to compare remote `/health` version against the plugin (`0.3.0`) and verify `GET /api/servers` auth.
+In the **Orca Tunnel** panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the Bearer token, then **Connect**. Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link into rewrite pairing. Toggle **EN / 中文** anytime; run **Diagnose** to compare remote `/health` version against the plugin (`0.3.1`) and verify `GET /api/servers` auth.
 
 Local development load (interactive approval):
 
@@ -114,6 +114,16 @@ bash deploy/bridge/install-bridge.sh --dry-run
 
 Env file: `/etc/orca-tunnel/orca-tunnel-bridge.env` (`0600`; pass `--force` to overwrite). Unit: `orca-tunnel-bridge`. Optional: `--local-port`, `--prefix`. Env vars: `ORCA_TUNNEL_RELAY_HOST`, `ORCA_TUNNEL_SERVER_ID`, `ORCA_TUNNEL_TOKEN`, `ORCA_TUNNEL_LOCAL_PORT`, `ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK` (`1` only enables plaintext `ws://` on loopback).
 
+The bridge uses the relay's advertised heartbeat interval (clamped to 1–60 seconds, with a 20-second fallback). It reconnects when no valid bridge frame arrives within one interval of a ping or when total inbound inactivity reaches the greater of 2.5 intervals and 15 seconds.
+
+| Optional bridge environment variable | Default (ms) | Valid range (ms) |
+| --- | ---: | ---: |
+| `ORCA_TUNNEL_KEEPALIVE_MS` (TCP keepalive initial delay) | 15000 | 1000–120000 |
+| `ORCA_TUNNEL_CONNECT_TIMEOUT_MS` (TCP/TLS/WebSocket handshake) | 15000 | 100–120000 |
+| `ORCA_TUNNEL_AUTH_TIMEOUT_MS` (after sending auth) | 10000 | 100–120000 |
+
+Omitted or out-of-range values use the defaults.
+
 ## Fleet API (`GET /api/servers`)
 
 Requires `Authorization: Bearer <ORCA_TUNNEL_TOKEN>` (constant-time SHA-256 compare). Responses use `Cache-Control: no-store`. Missing/invalid token → `401`; non-`GET` → `405`.
@@ -129,7 +139,7 @@ Requires `Authorization: Bearer <ORCA_TUNNEL_TOKEN>` (constant-time SHA-256 comp
       "connectedAt": 0,
       "lastSeenAt": 0,
       "activeSessions": 0,
-      "meta": { "platform": "darwin", "version": "0.3.0", "mode": "plugin" }
+      "meta": { "platform": "darwin", "version": "0.3.1", "mode": "plugin" }
     }
   ]
 }

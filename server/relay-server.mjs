@@ -21,7 +21,7 @@ import {
   WIRE_VERSION
 } from '../src/wire.mjs'
 
-const VERSION = '0.3.0'
+const VERSION = '0.3.1'
 
 /**
  * @typedef {object} RelayServerOptions
@@ -345,11 +345,10 @@ export function createRelayServer(options) {
         const buf = Buffer.isBuffer(data) ? data : Buffer.from(data)
         const { header, payload } = decodeEnvelope(buf, { maxPayloadBytes })
         const entry = serverId ? bridges.get(serverId) : null
-        if (entry && entry.ws === ws) {
-          entry.lastSeenAt = Date.now()
-          entry.alive = true
-        }
-        routeBridgeEnvelope(serverId, header, payload)
+        if (!entry || entry.ws !== ws) return
+        entry.lastSeenAt = Date.now()
+        entry.alive = true
+        routeBridgeEnvelope(entry, header, payload)
       } catch (err) {
         log(`bridge envelope error: ${err instanceof Error ? err.message : String(err)}`)
         if (err instanceof RangeError && String(err.message).includes('payload')) {
@@ -395,18 +394,14 @@ export function createRelayServer(options) {
   }
 
   /**
-   * @param {string | null} serverId
+   * @param {{ ws: import('ws').WebSocket, sessions: Map<string, import('ws').WebSocket> }} entry
    * @param {object} header
    * @param {Uint8Array} payload
    */
-  function routeBridgeEnvelope(serverId, header, payload) {
-    if (!serverId) return
-    const entry = bridges.get(serverId)
-    if (!entry) return
-
+  function routeBridgeEnvelope(entry, header, payload) {
     if (header.type === 'ping') {
       try {
-        entry.ws.send(encodeEnvelope(makePongHeader(header.ts ?? Date.now())))
+        entry.ws.send(encodeEnvelope(makePongHeader(typeof header.ts === 'number' ? header.ts : Date.now())))
       } catch {
         // ignore
       }

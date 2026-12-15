@@ -112,7 +112,7 @@ test('v0.3 auth meta is sanitized and exposed on /api/servers; invalid meta igno
         serverId: SERVER_ID,
         meta: {
           platform: 'linux',
-          version: '0.3.0',
+          version: '0.3.1',
           mode: 'headless',
           extra: 'drop-me',
           versionEvil: 'bad version with spaces'
@@ -129,13 +129,13 @@ test('v0.3 auth meta is sanitized and exposed on /api/servers; invalid meta igno
     assert.equal(body.servers.length, 1)
     assert.deepEqual(body.servers[0].meta, {
       platform: 'linux',
-      version: '0.3.0',
+      version: '0.3.1',
       mode: 'headless'
     })
 
     const health = await fetch(`http://${addr.host}:${addr.port}/health`)
     const healthBody = await health.json()
-    assert.deepEqual(healthBody, { ok: true, version: '0.3.0' })
+    assert.deepEqual(healthBody, { ok: true, version: '0.3.1' })
     assert.equal('servers' in healthBody, false)
 
     // Legacy bridge without meta still works
@@ -182,17 +182,23 @@ test('invalid serverId is rejected', async () => {
   })
 })
 
-test('supersede closes old bridge with 4009', async () => {
-  await withServer({}, async (_relay, addr, track) => {
+test('supersede closes old bridge with 4009 and ignores its late heartbeat', async () => {
+  await withServer({}, async (relay, addr, track) => {
     const first = await openWs(`ws://${addr.host}:${addr.port}/_bridge`, track)
     first.send(JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: SERVER_ID }))
     await onceMessage(first)
+    const previous = relay._bridges.get(SERVER_ID).ws
     const firstClosed = onceClose(first)
 
     const second = await openWs(`ws://${addr.host}:${addr.port}/_bridge`, track)
     second.send(JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: SERVER_ID }))
     const ok = JSON.parse((await onceMessage(second)).data.toString('utf8'))
     assert.equal(ok.type, 'auth_ok')
+
+    const pong = onceMessage(second)
+    previous.emit('message', encodeEnvelope(makePingHeader(1)), true)
+    second.send(encodeEnvelope(makePingHeader(2)))
+    assert.deepEqual(decodeEnvelope((await pong).data).header, { v: 1, type: 'pong', ts: 2 })
 
     const { code } = await firstClosed
     assert.equal(code, CLOSE.SUPERSEDED)
@@ -348,7 +354,7 @@ test('/health privacy — no bridges, serverIds, or tokens', async () => {
     const res = await fetch(`http://${addr.host}:${addr.port}/health`)
     assert.equal(res.status, 200)
     const body = await res.json()
-    assert.deepEqual(body, { ok: true, version: '0.3.0' })
+    assert.deepEqual(body, { ok: true, version: '0.3.1' })
     const text = JSON.stringify(body)
     assert.equal(text.includes(TOKEN), false)
     assert.equal(text.includes(SERVER_ID), false)
@@ -494,7 +500,7 @@ test('GET /api/servers lists sorted online nodes with connectedAt, lastSeenAt, a
     // /health still exposes zero serverIds while bridges are connected
     const healthRes = await fetch(`http://${addr.host}:${addr.port}/health`)
     const healthBody = await healthRes.json()
-    assert.deepEqual(healthBody, { ok: true, version: '0.3.0' })
+    assert.deepEqual(healthBody, { ok: true, version: '0.3.1' })
     const healthText = JSON.stringify(healthBody)
     assert.equal(healthText.includes('alpha-node'), false)
     assert.equal(healthText.includes('mid-node'), false)

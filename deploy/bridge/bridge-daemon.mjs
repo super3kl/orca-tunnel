@@ -12,6 +12,7 @@ import {
   CLOSE,
   decodeEnvelope,
   encodeEnvelope,
+  makePingHeader,
   makePongHeader,
   sanitizeCloseCode,
   truncateCloseReason,
@@ -20,11 +21,13 @@ import {
   WIRE_VERSION
 } from '../../src/wire.mjs'
 
-const VERSION = '0.3.0'
+const VERSION = '0.3.1'
 const WS_CONNECTING = 0
 const WS_OPEN = 1
-const WS_CLOSING = 2
-const WS_CLOSED = 3
+const DEFAULT_HEARTBEAT_MS = 20_000
+const DEFAULT_KEEPALIVE_MS = 15_000
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
+const DEFAULT_AUTH_TIMEOUT_MS = 10_000
 const LOCAL_CONNECT_TIMEOUT_MS = 10_000
 const LOCAL_CLOSE_GRACE_MS = 200
 const MAX_EARLY_FRAMES = 32
@@ -155,6 +158,10 @@ function log(level, msg, secrets) {
   console.error(`[orca-tunnel-bridge] ${level}: ${redact(msg, secrets)}`)
 }
 
+function boundedMs(value, fallback, min, max) {
+  return Number.isInteger(value) && value >= min && value <= max ? value : fallback
+}
+
 /** Normalize WS message data to Uint8Array (Blob / ArrayBuffer / views). */
 export async function toUint8Array(data) {
   if (data == null) return new Uint8Array(0)
@@ -205,6 +212,15 @@ export function loadBridgeConfig(envMap = process.env) {
     localPort,
     localPath,
     allowInsecureLoopback: allowInsecure,
+    keepAliveInitialDelayMs: boundedMs(
+      Number(get('ORCA_TUNNEL_KEEPALIVE_MS')), DEFAULT_KEEPALIVE_MS, 1000, 120_000
+    ),
+    connectTimeoutMs: boundedMs(
+      Number(get('ORCA_TUNNEL_CONNECT_TIMEOUT_MS')), DEFAULT_CONNECT_TIMEOUT_MS, 100, 120_000
+    ),
+    authTimeoutMs: boundedMs(
+      Number(get('ORCA_TUNNEL_AUTH_TIMEOUT_MS')), DEFAULT_AUTH_TIMEOUT_MS, 100, 120_000
+    ),
     bridgeUrl: `${scheme}://${host}/_bridge`,
     secrets: [token]
   }
@@ -212,7 +228,21 @@ export function loadBridgeConfig(envMap = process.env) {
 
 /**
  * @param {ReturnType<typeof loadBridgeConfig>} cfg
- * @param {{ WebSocketImpl?: typeof WebSocket, LocalWebSocketImpl?: typeof WebSocket, signal?: AbortSignal, tlsCa?: string | Buffer | Array<string | Buffer> }} [opts]
+ * @param {{
+ *   WebSocketImpl?: typeof WebSocket,
+ *   LocalWebSocketImpl?: typeof WebSocket,
+ *   signal?: AbortSignal,
+ *   tlsCa?: string | Buffer | Array<string | Buffer>,
+ *   keepAliveInitialDelayMs?: number,
+ *   connectTimeoutMs?: number,
+ *   authTimeoutMs?: number,
+ *   heartbeatMs?: number,
+ *   heartbeatTimeoutMs?: number,
+ *   softDeathMs?: number,
+ *   backoffBaseMs?: number,
+ *   backoffMaxMs?: number,
+ *   random?: () => number
+ * }} [opts]
  */
 export async function runBridgeDaemon(cfg, opts = {}) {
   const BridgeWS = opts.WebSocketImpl ?? globalThis.WebSocket
@@ -220,40 +250,34 @@ export async function runBridgeDaemon(cfg, opts = {}) {
   if (typeof BridgeWS !== 'function') throw new Error('WebSocket is not available')
   if (typeof LocalWS !== 'function') throw new Error('Local WebSocket is not available')
 
+  const keepAliveInitialDelayMs = boundedMs(
+    opts.keepAliveInitialDelayMs ?? cfg.keepAliveInitialDelayMs, DEFAULT_KEEPALIVE_MS, 1000, 120_000
+  )
+  const connectTimeoutMs = boundedMs(
+    opts.connectTimeoutMs ?? cfg.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS, 100, 120_000
+  )
+  const authTimeoutMs = boundedMs(
+    opts.authTimeoutMs ?? cfg.authTimeoutMs, DEFAULT_AUTH_TIMEOUT_MS, 100, 120_000
+  )
+  const backoffBaseMs = boundedMs(opts.backoffBaseMs, 1000, 1, 15_000)
+  const backoffMaxMs = boundedMs(opts.backoffMaxMs, 15_000, backoffBaseMs, 120_000)
+  const random = opts.random ?? Math.random
+
   let stopped = false
   /** @type {import('ws').WebSocket | WebSocket | null} */
   let bridge = null
-  /** @type {net.Socket | null} */
-  let bridgeSock = null
   /** @type {Map<string, LocalSession>} */
   const locals = new Map()
-  let heartbeatTimer = null
   let reconnectAttempt = 0
-  /** @type {(() => void) | null} */
-  let resolveClosedWait = null
   /** @type {(() => void) | null} */
   let resolveReconnectWait = null
   /** @type {ReturnType<typeof setTimeout> | null} */
   let reconnectTimer = null
   /** @type {(() => void) | null} */
   let cancelConnectOnce = null
-  /** @type {{ dispose: () => void } | null} */
-  let currentBridgeDial = null
-  let bridgeDialGen = 0
   const secrets = cfg.secrets
   /** Optional PEM CA bundle for tests (never disables verification). */
   const tlsCa = opts.tlsCa
-
-  const disposeBridgeDial = () => {
-    if (!currentBridgeDial) return
-    const d = currentBridgeDial
-    currentBridgeDial = null
-    try {
-      d.dispose()
-    } catch {
-      /* ignore */
-    }
-  }
 
   /**
    * @typedef {{
@@ -272,15 +296,21 @@ export async function runBridgeDaemon(cfg, opts = {}) {
    * }} LocalSession
    */
 
-  const clearHeartbeat = () => {
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer)
-      heartbeatTimer = null
-    }
+  const finalizeLocal = (session) => {
+    clearTimeout(session.closeGraceTimer)
+    session.closeGraceTimer = null
+    killSocket(session.upstreamSock)
+    killSocket(session.clientSock)
+    session.upstreamSock = null
+    session.clientSock = null
+    locals.delete(session.connectionId)
   }
 
-  const destroyLocal = (session, code = CLOSE.NORMAL, reason = 'shutdown') => {
-    if (!session || session.closed) return
+  const destroyLocal = (session, code = CLOSE.NORMAL, reason = 'shutdown', force = false) => {
+    if (session.closed) {
+      if (force) finalizeLocal(session)
+      return
+    }
     session.closed = true
     if (session.connectTimer) {
       clearTimeout(session.connectTimer)
@@ -320,49 +350,13 @@ export async function runBridgeDaemon(cfg, opts = {}) {
       /* ignore */
     }
     session.proxyServer = null
+    if (force) {
+      finalizeLocal(session)
+      return
+    }
     // Keep tracking until grace expires so we can force-kill unresponsive peers.
-    session.closeGraceTimer = setTimeout(() => {
-      session.closeGraceTimer = null
-      killSocket(session.upstreamSock)
-      killSocket(session.clientSock)
-      session.upstreamSock = null
-      session.clientSock = null
-      locals.delete(session.connectionId)
-    }, LOCAL_CLOSE_GRACE_MS)
+    session.closeGraceTimer = setTimeout(() => finalizeLocal(session), LOCAL_CLOSE_GRACE_MS)
     session.closeGraceTimer.unref?.()
-  }
-
-  const cleanupLocals = () => {
-    for (const session of [...locals.values()]) {
-      destroyLocal(session)
-    }
-  }
-
-  const closeBridgeSocket = () => {
-    clearHeartbeat()
-    cleanupLocals()
-    disposeBridgeDial()
-    if (bridge) {
-      try {
-        bridge.close(CLOSE.NORMAL, 'shutdown')
-      } catch {
-        try {
-          bridge.close?.()
-        } catch {
-          /* ignore */
-        }
-      }
-      const sock = bridgeSock
-      bridge = null
-      bridgeSock = null
-      const t = setTimeout(() => killSocket(sock), LOCAL_CLOSE_GRACE_MS)
-      t.unref?.()
-    }
-    if (resolveClosedWait) {
-      const r = resolveClosedWait
-      resolveClosedWait = null
-      r()
-    }
   }
 
   const stop = () => {
@@ -376,12 +370,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
       resolveReconnectWait = null
       r()
     }
-    if (cancelConnectOnce) {
-      const c = cancelConnectOnce
-      cancelConnectOnce = null
-      c()
-    }
-    closeBridgeSocket()
+    cancelConnectOnce?.()
   }
 
   const onSignal = () => {
@@ -520,6 +509,10 @@ export async function runBridgeDaemon(cfg, opts = {}) {
         proxy.close()
       } catch {
         /* ignore */
+      }
+      if (session.closed) {
+        killSocket(clientSock)
+        return
       }
       session.clientSock = clientSock
       const upstream = net.connect(cfg.localPort, '127.0.0.1')
@@ -669,336 +662,283 @@ export async function runBridgeDaemon(cfg, opts = {}) {
     }
   }
 
-  const dialBridge = () =>
-    new Promise((resolve, reject) => {
-      let target
-      try {
-        target = new URL(cfg.bridgeUrl)
-      } catch (err) {
-        reject(err)
-        return
-      }
-      const useTls = target.protocol === 'wss:'
-      if (!useTls && target.protocol !== 'ws:') {
-        reject(new Error(`unsupported bridge URL protocol: ${target.protocol}`))
-        return
-      }
-      if (!useTls && !(cfg.allowInsecureLoopback && isLoopbackHostname(target.hostname))) {
-        reject(new Error('plaintext ws:// bridge requires allowInsecureLoopback on loopback'))
-        return
-      }
-      const targetPort = Number(target.port || (useTls ? 443 : 80))
-      const rawHost = target.hostname
-      // URL.hostname may keep IPv6 brackets (`[::1]`); strip before net/tls.connect.
-      let connectHost =
-        rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost
-      if (connectHost === 'localhost') connectHost = '127.0.0.1'
-      const authority = target.host
-      const servername = isIpHostname(rawHost) ? undefined : rawHost
-      /** @type {net.Socket | tls.TLSSocket | null} */
-      let clientSock = null
-      /** @type {net.Socket | tls.TLSSocket | null} */
-      let upstream = null
-      let disposed = false
-      const hostRewrite = { buf: null, done: false }
+  const dialBridge = (onReady, onError) => {
+    const target = new URL(cfg.bridgeUrl)
+    const useTls = target.protocol === 'wss:'
+    if (!useTls && target.protocol !== 'ws:') {
+      throw new Error(`unsupported bridge URL protocol: ${target.protocol}`)
+    }
+    if (!useTls && !(cfg.allowInsecureLoopback && isLoopbackHostname(target.hostname))) {
+      throw new Error('plaintext ws:// bridge requires allowInsecureLoopback on loopback')
+    }
+    const targetPort = Number(target.port || (useTls ? 443 : 80))
+    const rawHost = target.hostname
+    // URL.hostname may keep IPv6 brackets (`[::1]`); strip before net/tls.connect.
+    let connectHost =
+      rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost
+    if (connectHost === 'localhost') connectHost = '127.0.0.1'
+    const authority = target.host
+    const servername = isIpHostname(rawHost) ? undefined : rawHost
+    let clientSock = null
+    let upstream = null
+    let disposed = false
+    const hostRewrite = { buf: null, done: false }
 
-      const dispose = () => {
-        if (disposed) return
-        disposed = true
-        try {
-          proxy.close()
-        } catch {
-          /* ignore */
+    const disposeProxy = () => {
+      if (disposed) return
+      disposed = true
+      proxy.close()
+      killSocket(upstream, !useTls)
+      killSocket(clientSock)
+      hostRewrite.buf = null
+    }
+
+    const bindPipe = (sock, up) => {
+      sock.on('error', () => killSocket(up, !useTls))
+      up.on('error', () => killSocket(sock))
+      up.on('data', (chunk) => {
+        if (!sock.destroyed && sock.writable) {
+          if (!sock.write(chunk) && !up.isPaused()) up.pause()
         }
-        killSocket(upstream)
-        killSocket(clientSock)
-        upstream = null
-        clientSock = null
-      }
-
-      const bindPipe = (sock, up) => {
-        sock.on('error', () => killSocket(up))
-        up.on('error', () => killSocket(sock))
-        up.on('data', (chunk) => {
-          if (!sock.destroyed && sock.writable) {
-            if (!sock.write(chunk) && !up.isPaused()) up.pause()
-          }
-        })
-        sock.on('drain', () => up.resume())
-        up.on('end', () => {
-          if (!sock.destroyed && sock.writable) sock.end()
-        })
-        sock.on('data', (chunk) => {
-          if (up.destroyed || !up.writable) return
-          try {
-            const out = rewriteUpgradeHost(chunk, authority, hostRewrite)
-            if (out == null) return
-            if (!up.write(out) && !sock.isPaused()) sock.pause()
-          } catch {
-            killSocket(sock)
-            killSocket(up)
-          }
-        })
-        up.on('drain', () => sock.resume())
-        sock.on('end', () => {
-          if (!up.destroyed && up.writable) up.end()
-        })
-      }
-
-      const proxy = net.createServer((sock) => {
+      })
+      sock.on('drain', () => up.resume())
+      up.on('end', () => {
+        if (!sock.destroyed && sock.writable) sock.end()
+      })
+      sock.on('data', (chunk) => {
+        if (up.destroyed || !up.writable) return
         try {
-          proxy.close()
+          const out = rewriteUpgradeHost(chunk, authority, hostRewrite)
+          if (out == null) return
+          if (!up.write(out) && !sock.isPaused()) sock.pause()
         } catch {
-          /* ignore */
-        }
-        if (disposed) {
           killSocket(sock)
-          return
+          killSocket(up, !useTls)
         }
-        clientSock = sock
-        bridgeSock = sock
-        if (useTls) {
-          /** @type {tls.ConnectionOptions} */
-          const tlsOpts = {
-            host: connectHost,
-            port: targetPort,
-            servername,
-            rejectUnauthorized: true
-          }
-          if (tlsCa) tlsOpts.ca = tlsCa
-          upstream = tls.connect(tlsOpts)
-        } else {
-          upstream = net.connect(targetPort, connectHost)
-        }
-        bindPipe(sock, upstream)
       })
-      proxy.once('error', (err) => {
-        dispose()
-        reject(err)
+      up.on('drain', () => sock.resume())
+      sock.on('end', () => {
+        if (!up.destroyed && up.writable) up.end()
       })
-      proxy.listen(0, '127.0.0.1', () => {
-        if (disposed) {
-          reject(new Error('bridge dial disposed'))
-          return
-        }
-        const addr = proxy.address()
-        const port = typeof addr === 'object' && addr ? addr.port : 0
-        const localUrl = `ws://127.0.0.1:${port}${target.pathname}${target.search}`
-        let ws
-        try {
-          ws = new BridgeWS(localUrl)
-        } catch (err) {
-          dispose()
-          reject(err)
-          return
-        }
-        try {
-          ws.binaryType = 'arraybuffer'
-        } catch {
-          /* ignore */
-        }
-        resolve({ ws, dispose })
-      })
-    })
+    }
 
+    const proxy = net.createServer((sock) => {
+      proxy.close()
+      if (disposed) {
+        killSocket(sock)
+        return
+      }
+      clientSock = sock
+      try {
+        upstream = useTls
+          ? tls.connect({
+              host: connectHost,
+              port: targetPort,
+              servername,
+              rejectUnauthorized: true,
+              ...(tlsCa ? { ca: tlsCa } : {})
+            })
+          : net.connect(targetPort, connectHost)
+        bindPipe(sock, upstream)
+      } catch (err) {
+        onError(err)
+        return
+      }
+      try {
+        if (!upstream.destroyed && typeof upstream.setKeepAlive === 'function') {
+          upstream.setKeepAlive(true, keepAliveInitialDelayMs)
+        }
+      } catch {
+        // The socket may already have closed.
+      }
+    })
+    proxy.once('error', onError)
+    proxy.listen(0, '127.0.0.1', () => {
+      if (disposed) return
+      const port = proxy.address().port
+      const localUrl = `ws://127.0.0.1:${port}${target.pathname}${target.search}`
+      let ws
+      try {
+        ws = new BridgeWS(localUrl)
+      } catch (err) {
+        onError(err)
+        return
+      }
+      try {
+        ws.binaryType = 'arraybuffer'
+      } catch {
+        /* ignore */
+      }
+      onReady(ws)
+    })
+    return disposeProxy
+  }
+
+  // An attempt owns its transport and timers from dialing through disconnection.
   const connectOnce = () =>
     new Promise((resolve) => {
       let settled = false
-      /** @type {ReturnType<typeof setTimeout> | null} */
-      let authTimer = null
+      let authenticated = false
       let ws = null
-      const dialGen = ++bridgeDialGen
-      const finish = (ok) => {
+      let disposeProxy = null
+      let authTimer = null
+      let heartbeatTimer = null
+      let heartbeatReplyTimer = null
+      let softDeathTimer = null
+      let lastActivityAt = 0
+      let inbound = Promise.resolve()
+
+      const finish = () => {
         if (settled) return
         settled = true
-        if (cancelConnectOnce) cancelConnectOnce = null
-        if (authTimer) {
-          clearTimeout(authTimer)
-          authTimer = null
-        }
-        if (!ok && dialGen === bridgeDialGen) {
-          disposeBridgeDial()
-          if (bridge === ws) {
-            bridge = null
-            bridgeSock = null
-          }
-        }
-        resolve(ok)
-      }
-      cancelConnectOnce = () => {
-        if (authTimer) {
-          clearTimeout(authTimer)
-          authTimer = null
+        cancelConnectOnce = null
+        clearTimeout(connectTimer)
+        clearTimeout(authTimer)
+        clearInterval(heartbeatTimer)
+        clearTimeout(heartbeatReplyTimer)
+        clearTimeout(softDeathTimer)
+        bridge = null
+        disposeProxy?.()
+        for (const session of locals.values()) {
+          destroyLocal(session, CLOSE.NORMAL, 'bridge unavailable', true)
         }
         if (ws) {
+          ws.removeEventListener?.('open', onOpen)
+          ws.removeEventListener?.('message', onMessage)
           try {
-            ws.close(CLOSE.NORMAL, 'shutdown')
-          } catch {
-            /* ignore */
-          }
-          try {
-            if (typeof ws.terminate === 'function') ws.terminate()
+            if (ws.readyState <= WS_OPEN) {
+              if (typeof ws.terminate === 'function') ws.terminate()
+              else ws.close(CLOSE.NORMAL, 'shutdown')
+            }
           } catch {
             /* ignore */
           }
         }
-        if (dialGen === bridgeDialGen) disposeBridgeDial()
-        bridgeSock = null
-        if (bridge === ws) bridge = null
-        finish(false)
-      }
-      if (stopped) {
-        finish(false)
-        return
+        resolve(false)
       }
 
-      void dialBridge()
-        .then((dial) => {
-          if (stopped || settled || dialGen !== bridgeDialGen) {
-            dial.dispose()
-            finish(false)
+      const fail = (message) => {
+        if (settled) return
+        log('warn', message, secrets)
+        finish()
+      }
+
+      const noteActivity = () => {
+        lastActivityAt = performance.now()
+        clearTimeout(heartbeatReplyTimer)
+        heartbeatReplyTimer = null
+      }
+
+      const startHeartbeat = (advertisedMs) => {
+        const relayInterval = Number.isFinite(advertisedMs) && advertisedMs > 0
+          ? Math.min(60_000, Math.max(1000, Math.round(advertisedMs)))
+          : DEFAULT_HEARTBEAT_MS
+        const heartbeatMs = boundedMs(opts.heartbeatMs, relayInterval, 10, 60_000)
+        const heartbeatTimeoutMs = boundedMs(opts.heartbeatTimeoutMs, heartbeatMs, 10, 120_000)
+        const softDeathMs = boundedMs(
+          opts.softDeathMs, Math.max(heartbeatMs * 2.5, 15_000), 10, 300_000
+        )
+        const checkActivity = () => {
+          const remaining = softDeathMs - (performance.now() - lastActivityAt)
+          if (remaining <= 0) fail('soft-death timeout; bridge inactive')
+          else softDeathTimer = setTimeout(checkActivity, Math.ceil(remaining))
+        }
+
+        noteActivity()
+        softDeathTimer = setTimeout(checkActivity, softDeathMs)
+        heartbeatTimer = setInterval(() => {
+          if (heartbeatReplyTimer || ws.readyState !== WS_OPEN) return
+          try {
+            ws.send(encodeEnvelope(makePingHeader()))
+          } catch (err) {
+            fail(`heartbeat send failed: ${err}`)
             return
           }
-          currentBridgeDial = dial
-          ws = dial.ws
-          bridge = ws
+          heartbeatReplyTimer = setTimeout(
+            () => fail('heartbeat reply timeout; bridge inactive'),
+            heartbeatTimeoutMs
+          )
+        }, heartbeatMs)
+      }
 
-          authTimer = setTimeout(() => {
-            if (dialGen !== bridgeDialGen) return
-            log('warn', 'auth timeout', secrets)
+      const onOpen = () => {
+        clearTimeout(connectTimer)
+        try {
+          ws.send(JSON.stringify({
+            type: 'auth',
+            v: WIRE_VERSION,
+            token: cfg.token,
+            serverId: cfg.serverId,
+            meta: {
+              platform: platformMeta(),
+              version: VERSION,
+              mode: 'headless'
+            }
+          }))
+          authTimer = setTimeout(() => fail('auth timeout'), authTimeoutMs)
+        } catch (err) {
+          fail(`auth send failed: ${err}`)
+        }
+      }
+
+      const onMessage = ({ data }) => {
+        inbound = inbound.then(async () => {
+          if (settled) return
+          if (typeof data === 'string') {
+            if (authenticated || !authTimer) return
+            let msg
             try {
-              ws.close(CLOSE.AUTH_TIMEOUT, 'auth timeout')
+              msg = JSON.parse(data)
             } catch {
-              /* ignore */
-            }
-            finish(false)
-          }, 8000)
-
-          ws.addEventListener('open', () => {
-            if (settled || dialGen !== bridgeDialGen) return
-            try {
-              ws.send(
-                JSON.stringify({
-                  type: 'auth',
-                  v: 1,
-                  token: cfg.token,
-                  serverId: cfg.serverId,
-                  meta: {
-                    platform: platformMeta(),
-                    version: VERSION,
-                    mode: 'headless'
-                  }
-                })
-              )
-            } catch (err) {
-              log('error', `auth send failed: ${err}`, secrets)
-              if (authTimer) {
-                clearTimeout(authTimer)
-                authTimer = null
-              }
-              finish(false)
-            }
-          })
-
-          let bridgeInChain = Promise.resolve()
-          ws.addEventListener('message', (ev) => {
-            if (dialGen !== bridgeDialGen) return
-            const data = ev.data
-            if (typeof data === 'string') {
-              let msg
-              try {
-                msg = JSON.parse(data)
-              } catch {
-                return
-              }
-              if (msg?.type === 'auth_ok') {
-                if (authTimer) {
-                  clearTimeout(authTimer)
-                  authTimer = null
-                }
-                reconnectAttempt = 0
-                log('info', `authenticated as ${cfg.serverId}`, secrets)
-                const hb = typeof msg.heartbeatMs === 'number' ? msg.heartbeatMs : 20_000
-                clearHeartbeat()
-                heartbeatTimer = setInterval(() => {
-                  if (!bridge || bridge.readyState !== WS_OPEN) return
-                  try {
-                    if (typeof bridge.ping === 'function') bridge.ping()
-                  } catch {
-                    /* ignore */
-                  }
-                }, hb)
-                finish(true)
-                return
-              }
-              if (msg?.type === 'auth_err') {
-                if (authTimer) {
-                  clearTimeout(authTimer)
-                  authTimer = null
-                }
-                log('error', 'auth rejected', secrets)
-                try {
-                  ws.close(CLOSE.UNAUTHORIZED, 'unauthorized')
-                } catch {
-                  /* ignore */
-                }
-                finish(false)
-              }
               return
             }
-            bridgeInChain = bridgeInChain.then(async () => {
-              if (dialGen !== bridgeDialGen) return
-              try {
-                const sync = toUint8ArraySync(data)
-                const buf = sync ?? (await toUint8Array(data))
-                if (buf.byteLength === 0) return
-                const { header, payload } = decodeEnvelope(Buffer.from(buf))
-                handleEnvelope(header, payload)
-              } catch (err) {
-                log('warn', `envelope error: ${err}`, secrets)
-              }
-            })
-          })
-
-          ws.addEventListener('close', () => {
-            if (dialGen !== bridgeDialGen) return
-            if (authTimer) {
+            if (msg?.type === 'auth_err') {
+              fail('auth rejected')
+            } else if (msg?.type === 'auth_ok' && (msg.v === undefined || msg.v === WIRE_VERSION)) {
               clearTimeout(authTimer)
               authTimer = null
+              authenticated = true
+              bridge = ws
+              reconnectAttempt = 0
+              log('info', `authenticated as ${cfg.serverId}`, secrets)
+              startHeartbeat(msg.heartbeatMs)
             }
-            clearHeartbeat()
-            cleanupLocals()
-            disposeBridgeDial()
-            if (bridge === ws) {
-              bridge = null
-              bridgeSock = null
-            }
-            finish(false)
-            if (resolveClosedWait) {
-              const r = resolveClosedWait
-              resolveClosedWait = null
-              r()
-            }
-          })
-
-          ws.addEventListener('error', () => {
-            // close handles reconnect
-          })
+            return
+          }
+          if (!authenticated) return
+          try {
+            const bytes = toUint8ArraySync(data) ?? (await toUint8Array(data))
+            if (settled) return
+            const { header, payload } = decodeEnvelope(bytes)
+            noteActivity()
+            handleEnvelope(header, payload)
+          } catch (err) {
+            log('warn', `envelope error: ${err}`, secrets)
+          }
         })
-        .catch((err) => {
-          log('error', `WebSocket construct failed: ${err}`, secrets)
-          if (dialGen === bridgeDialGen) disposeBridgeDial()
-          finish(false)
-        })
-    })
-
-  const waitUntilBridgeClosed = () =>
-    new Promise((resolve) => {
-      if (stopped || !bridge || bridge.readyState > WS_OPEN) {
-        resolve(undefined)
-        return
       }
-      resolveClosedWait = resolve
+
+      const onError = () => fail('bridge WebSocket error')
+      const onClose = () => {
+        ws.removeEventListener?.('error', onError)
+        ws.removeEventListener?.('close', onClose)
+        finish()
+      }
+      const onReady = (socket) => {
+        ws = socket
+        ws.addEventListener('open', onOpen, { once: true })
+        ws.addEventListener('message', onMessage)
+        ws.addEventListener('close', onClose)
+        ws.addEventListener('error', onError)
+      }
+
+      cancelConnectOnce = finish
+      const connectTimer = setTimeout(() => fail('connect timeout'), connectTimeoutMs)
+      try {
+        disposeProxy = dialBridge(onReady, (err) => fail(`bridge dial failed: ${err}`))
+      } catch (err) {
+        fail(`bridge dial failed: ${err}`)
+      }
     })
 
   const waitReconnect = (ms) =>
@@ -1018,14 +958,12 @@ export async function runBridgeDaemon(cfg, opts = {}) {
   try {
     while (!stopped) {
       log('info', `connecting ${cfg.bridgeUrl}`, secrets)
-      const ok = await connectOnce()
+      await connectOnce()
       if (stopped) break
-      if (ok) {
-        await waitUntilBridgeClosed()
-      }
-      if (stopped) break
-      reconnectAttempt++
-      const wait = Math.min(30_000, 1000 * 2 ** Math.min(reconnectAttempt, 5))
+      const delay = Math.min(backoffMaxMs, backoffBaseMs * 2 ** Math.min(reconnectAttempt++, 31))
+      const low = Math.max(1, delay * 0.8)
+      const high = Math.min(backoffMaxMs, delay * 1.2)
+      const wait = Math.round(low + (high - low) * random())
       log('info', `reconnect in ${wait}ms (attempt ${reconnectAttempt})`, secrets)
       await waitReconnect(wait)
     }
@@ -1052,9 +990,8 @@ if (isMain) {
   try {
     const cfg = loadBridgeConfig()
     await runBridgeDaemon(cfg)
-    process.exit(0)
   } catch (err) {
     console.error(`[orca-tunnel-bridge] fatal: ${err instanceof Error ? err.message : String(err)}`)
-    process.exit(1)
+    process.exitCode = 1
   }
 }

@@ -21,6 +21,7 @@ import {
   bridgeUrlFor,
   clientEndpointFor,
   isLoopbackHostname,
+  PLUGIN_VERSION,
   type BridgeState,
   type BridgeStatus,
   type ErrorParams,
@@ -711,7 +712,7 @@ export class BridgeClient {
               serverId: this.config.serverId,
               meta: {
                 platform,
-                version: '0.3.0',
+                version: PLUGIN_VERSION,
                 mode: 'plugin'
               }
             })

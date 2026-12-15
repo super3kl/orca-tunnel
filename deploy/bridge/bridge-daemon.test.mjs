@@ -7,10 +7,12 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from '../../server/node_modules/ws/wrapper.mjs'
 import { createRelayServer } from '../../server/relay-server.mjs'
+import { decodeEnvelope, encodeEnvelope, makePingHeader, makePongHeader, WIRE_VERSION } from '../../src/wire.mjs'
 import {
   loadBridgeConfig,
   rewriteUpgradeHost,
@@ -22,6 +24,109 @@ import {
 const TOKEN = 'bridge-daemon-token-012345'
 const SERVER_ID = 'headless-1'
 const DAEMON_PATH = fileURLToPath(new URL('./bridge-daemon.mjs', import.meta.url))
+
+async function waitFor(predicate, description) {
+  const deadline = performance.now() + 5000
+  while (!predicate()) {
+    assert.ok(performance.now() < deadline, description)
+    await delay(10)
+  }
+}
+
+function bridgeConfig(port, overrides = {}) {
+  return loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `127.0.0.1:${port}`,
+    ORCA_TUNNEL_SERVER_ID: SERVER_ID,
+    ORCA_TUNNEL_TOKEN: TOKEN,
+    ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: '1',
+    ...overrides
+  })
+}
+
+function launchDaemon(t, cfg, options) {
+  const ac = new AbortController()
+  const daemon = runBridgeDaemon(cfg, { signal: ac.signal, random: () => 0.5, ...options })
+  const stop = () => {
+    ac.abort()
+    return daemon
+  }
+  t.after(stop)
+  return stop
+}
+
+function captureLogs(t) {
+  const logs = []
+  t.mock.method(console, 'error', (msg) => logs.push(msg))
+  return logs
+}
+
+function recordKeepAlive(t, transport, isUpstream) {
+  const calls = []
+  const connect = transport.connect
+  t.mock.method(transport, 'connect', (...args) => {
+    const socket = connect(...args)
+    if (isUpstream(...args)) {
+      const setKeepAlive = socket.setKeepAlive.bind(socket)
+      socket.setKeepAlive = (enable, delayMs) => {
+        calls.push([enable, delayMs])
+        return setKeepAlive(enable, delayMs)
+      }
+    }
+    return socket
+  })
+  return calls
+}
+
+async function listenPeer(t, server) {
+  const peers = new Set()
+  server.on('connection', (socket) => {
+    peers.add(socket)
+    socket.on('error', () => {})
+    socket.on('close', () => peers.delete(socket))
+  })
+  t.after(async () => {
+    for (const peer of peers) peer.destroy()
+    await new Promise((resolve) => server.close(resolve))
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  return { port: server.address().port, peers }
+}
+
+async function listenBridgePeer(t, onBridge, upgradeDelayMs = 0) {
+  const server = createServer()
+  const wss = new WebSocketServer({ noServer: true })
+  const timers = new Set()
+  server.on('upgrade', (req, socket, head) => {
+    const upgrade = () => {
+      if (socket.destroyed) return
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('error', () => {})
+        onBridge(ws, socket)
+      })
+    }
+    if (upgradeDelayMs === 0) upgrade()
+    else {
+      const timer = setTimeout(() => {
+        timers.delete(timer)
+        upgrade()
+      }, upgradeDelayMs)
+      timers.add(timer)
+    }
+  })
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer)
+    for (const ws of wss.clients) ws.terminate()
+    return new Promise((resolve) => wss.close(resolve))
+  })
+  return listenPeer(t, server)
+}
+
+function acceptBridge(ws, heartbeatMs = 20_000) {
+  ws.send(JSON.stringify({ type: 'auth_ok', v: WIRE_VERSION, heartbeatMs }))
+}
 
 function onceMessage(ws, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
@@ -89,6 +194,9 @@ async function createLocalEcho() {
   return {
     port,
     messages,
+    get peerCount() {
+      return wss.clients.size
+    },
     async close() {
       await new Promise((resolve) => wss.close(() => httpServer.close(resolve)))
     }
@@ -111,6 +219,26 @@ test('loadBridgeConfig validates env and refuses non-loopback plaintext', () => 
       ORCA_TUNNEL_TOKEN: TOKEN
     })
   )
+})
+
+test('bridge timing environment variables accept bounded integers and default invalid input', () => {
+  const valid = bridgeConfig(8787, {
+    ORCA_TUNNEL_KEEPALIVE_MS: '19000',
+    ORCA_TUNNEL_CONNECT_TIMEOUT_MS: '20000',
+    ORCA_TUNNEL_AUTH_TIMEOUT_MS: '13000'
+  })
+  assert.equal(valid.keepAliveInitialDelayMs, 19_000)
+  assert.equal(valid.connectTimeoutMs, 20_000)
+  assert.equal(valid.authTimeoutMs, 13_000)
+
+  const invalid = bridgeConfig(8787, {
+    ORCA_TUNNEL_KEEPALIVE_MS: '-1',
+    ORCA_TUNNEL_CONNECT_TIMEOUT_MS: '120001',
+    ORCA_TUNNEL_AUTH_TIMEOUT_MS: '100.5'
+  })
+  assert.equal(invalid.keepAliveInitialDelayMs, 15_000)
+  assert.equal(invalid.connectTimeoutMs, 15_000)
+  assert.equal(invalid.authTimeoutMs, 10_000)
 })
 
 test('toUint8Array accepts Blob, ArrayBuffer, and Uint8Array', async () => {
@@ -177,7 +305,7 @@ test('native WebSocket factory: text+binary echo through relay with early frames
   }
   assert.ok(meta)
   assert.equal(meta.mode, 'headless')
-  assert.equal(meta.version, '0.3.0')
+  assert.equal(meta.version, '0.3.1')
 
   const client = await openWs(`ws://${addr.host}:${addr.port}/s/${SERVER_ID}`)
   // Send text immediately (may arrive as early frame before local open)
@@ -301,55 +429,231 @@ test('mixed B1/T2/B3/T4 local→remote order is preserved', async () => {
   await new Promise((resolve) => wss.close(() => httpServer.close(resolve)))
 })
 
-test('CLI child: SIGTERM exits 0; relay drop triggers reconnect', async () => {
-  const relay = createRelayServer({
-    bind: '127.0.0.1',
-    port: 0,
-    token: TOKEN,
-    authTimeoutMs: 2000,
-    heartbeatMs: 60_000,
-    log: () => {}
+test('negotiated wire heartbeat is bidirectional and valid inbound data counts as a reply', async (t) => {
+  let authCount = 0
+  let pings = 0
+  let pongTs
+  const peer = await listenBridgePeer(t, (ws) => {
+    ws.on('message', (raw, isBinary) => {
+      if (!isBinary) {
+        assert.equal(JSON.parse(raw.toString()).type, 'auth')
+        authCount++
+        acceptBridge(ws, 1000)
+        ws.send(encodeEnvelope(makePingHeader(1234)))
+        return
+      }
+      const { header } = decodeEnvelope(raw)
+      if (header.type === 'pong') pongTs = header.ts
+      if (header.type !== 'ping') return
+      pings++
+      if (pings === 2) {
+        ws.send(encodeEnvelope({ v: WIRE_VERSION, type: 'data', connectionId: 'closed', opcode: 'text' }))
+      } else {
+        ws.send(encodeEnvelope(makePongHeader(header.ts)))
+      }
+    })
   })
-  const addr = await relay.listen()
-  const echo = await createLocalEcho()
+  const keepAlive = recordKeepAlive(t, net, (port) => port === peer.port)
+  const cfg = bridgeConfig(peer.port, { ORCA_TUNNEL_KEEPALIVE_MS: '19000' })
+  const stop = launchDaemon(t, cfg, { heartbeatTimeoutMs: 300 })
 
-  const env = {
-    ...process.env,
-    ORCA_TUNNEL_RELAY_HOST: `${addr.host}:${addr.port}`,
-    ORCA_TUNNEL_SERVER_ID: 'cli-headless',
-    ORCA_TUNNEL_TOKEN: TOKEN,
-    ORCA_TUNNEL_LOCAL_PORT: String(echo.port),
-    ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: '1'
-  }
-
-  const child = spawn(process.execPath, [DAEMON_PATH], {
-    env,
-    stdio: ['ignore', 'ignore', 'pipe']
-  })
-  let stderr = ''
-  child.stderr.on('data', (c) => {
-    stderr += c.toString()
-  })
-
-  // Wait until authenticated
-  for (let i = 0; i < 80; i++) {
-    if (stderr.includes('authenticated as cli-headless')) break
-    await new Promise((r) => setTimeout(r, 50))
-  }
-  assert.match(stderr, /authenticated as cli-headless/)
-
-  // Drop relay → child should attempt reconnect (not exit 13)
-  await relay.close()
-  await new Promise((r) => setTimeout(r, 400))
-  assert.equal(child.exitCode, null)
-  assert.match(stderr, /reconnect in/)
-
-  // SIGTERM → exit 0
-  child.kill('SIGTERM')
-  const code = await new Promise((resolve) => child.once('exit', resolve))
-  assert.equal(code, 0)
-  await echo.close()
+  await waitFor(() => pings >= 3, 'expected three heartbeats at the advertised interval')
+  assert.equal(pongTs, 1234)
+  assert.equal(authCount, 1)
+  assert.equal(peer.peers.size, 1)
+  assert.deepEqual(keepAlive, [[true, 19_000]])
+  await stop()
+  await waitFor(() => peer.peers.size === 0, 'upstream socket still open after abort')
 })
+
+for (const [reason, timing] of [
+  ['heartbeat reply timeout', { heartbeatMs: 90, heartbeatTimeoutMs: 160, softDeathMs: 1500 }],
+  ['soft-death timeout', { heartbeatMs: 90, heartbeatTimeoutMs: 1500, softDeathMs: 290 }]
+]) {
+  test(`${reason} destroys a blackholed connection and its local session before reauthenticating`, async (t) => {
+    const logs = captureLogs(t)
+    const echo = await createLocalEcho()
+    let attempts = 0
+    let pingCount = 0
+    let firstSocket
+    const peer = await listenBridgePeer(t, (ws, socket) => {
+      ws.on('message', (raw, isBinary) => {
+        if (!isBinary) {
+          assert.equal(JSON.parse(raw.toString()).type, 'auth')
+          attempts++
+          acceptBridge(ws)
+          if (attempts === 1) {
+            firstSocket = socket
+            ws.send(encodeEnvelope({ v: WIRE_VERSION, type: 'open', connectionId: 'session-1' }))
+          }
+          return
+        }
+        const { header } = decodeEnvelope(raw)
+        if (header.type === 'ping') {
+          pingCount++
+          ws.send(encodeEnvelope(makePongHeader(header.ts)))
+        }
+      })
+    })
+    const cfg = bridgeConfig(peer.port, { ORCA_TUNNEL_LOCAL_PORT: String(echo.port) })
+    const stop = launchDaemon(t, cfg, { backoffBaseMs: 450, ...timing })
+    t.after(async () => {
+      await stop()
+      await echo.close()
+    })
+
+    await waitFor(() => pingCount > 0 && echo.peerCount === 1, 'expected a healthy bridge and local session')
+    // Drain TCP bytes without parsing WS frames or answering ping or close.
+    firstSocket.removeAllListeners('data')
+    firstSocket.resume()
+    const blackholedAt = performance.now()
+    await waitFor(
+      () => peer.peers.size === 0 && echo.peerCount === 0,
+      'blackholed bridge or local session survived the watchdog'
+    )
+    assert.ok(performance.now() - blackholedAt < 1200)
+    assert.ok(logs.some((entry) => entry.includes(reason)))
+    assert.ok(logs.every((entry) => !entry.includes(TOKEN)))
+    assert.equal(attempts, 1)
+    await waitFor(() => attempts === 2, 'expected authentication on the replacement socket')
+    await waitFor(() => logs.filter((entry) => entry.includes('authenticated as')).length === 2,
+      'daemon did not accept the second authentication')
+    assert.equal(peer.peers.size, 1)
+    await stop()
+    await waitFor(() => peer.peers.size === 0, 'replacement socket still open after abort')
+  })
+}
+
+for (const insecureLoopback of ['1', '0']) {
+  const handshake = insecureLoopback === '1' ? 'WebSocket upgrade' : 'TLS handshake'
+  test(`connect timeout destroys a stalled ${handshake} before authentication`, async (t) => {
+    const logs = captureLogs(t)
+    let accepted = false
+    const peer = await listenPeer(t, net.createServer((socket) => {
+      accepted = true
+      socket.resume()
+    }))
+    const cfg = bridgeConfig(peer.port, { ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: insecureLoopback })
+    launchDaemon(t, cfg, { connectTimeoutMs: 200, authTimeoutMs: 100 })
+
+    await waitFor(() => accepted, 'expected an upstream TCP socket')
+    await waitFor(() => logs.some((entry) => entry.endsWith('connect timeout')), 'missing connect timeout')
+    await waitFor(() => peer.peers.size === 0, 'stalled socket still open after connect timeout')
+    assert.ok(logs.every((entry) => !entry.includes('auth timeout')))
+  })
+}
+
+test('slow upgrade gets a full auth window after opening', async (t) => {
+  const logs = captureLogs(t)
+  let replyTimer
+  t.after(() => clearTimeout(replyTimer))
+  const peer = await listenBridgePeer(t, (ws) => {
+    ws.once('message', () => {
+      replyTimer = setTimeout(() => acceptBridge(ws), 300)
+    })
+  }, 650)
+  launchDaemon(t, bridgeConfig(peer.port), { connectTimeoutMs: 850, authTimeoutMs: 500 })
+
+  await waitFor(() => logs.some((entry) => entry.includes('authenticated as')), 'auth after slow upgrade failed')
+  await delay(250)
+  assert.equal(peer.peers.size, 1)
+  assert.ok(logs.every((entry) => !entry.includes('timeout')))
+})
+
+test('authentication timeout after WebSocket open destroys the upstream socket', async (t) => {
+  const logs = captureLogs(t)
+  let authReceived = false
+  const peer = await listenBridgePeer(t, (ws) => {
+    ws.once('message', (raw) => {
+      authReceived = JSON.parse(raw.toString()).type === 'auth'
+    })
+  })
+  launchDaemon(t, bridgeConfig(peer.port), { connectTimeoutMs: 500, authTimeoutMs: 130 })
+
+  await waitFor(() => authReceived, 'expected auth request on an open WebSocket')
+  await waitFor(() => logs.some((entry) => entry.endsWith('auth timeout')), 'missing auth timeout')
+  await waitFor(() => peer.peers.size === 0, 'socket still open after auth timeout')
+  assert.ok(logs.every((entry) => !entry.includes('connect timeout')))
+})
+
+test('reconnect delay jitters below the cap and resets only after auth_ok', async (t) => {
+  const logs = captureLogs(t)
+  let attempts = 0
+  const peer = await listenBridgePeer(t, (ws) => {
+    ws.once('message', () => {
+      attempts++
+      if (attempts === 5) {
+        acceptBridge(ws)
+        ws.close()
+      } else {
+        ws.send(JSON.stringify({ type: 'auth_err' }))
+      }
+    })
+  })
+  const samples = [0, 1, 1, 0, 0]
+  const stop = launchDaemon(t, bridgeConfig(peer.port), {
+    backoffBaseMs: 50,
+    backoffMaxMs: 130,
+    random: () => samples.shift() ?? 0.5
+  })
+  const delays = () => logs.flatMap((entry) => {
+    const match = /reconnect in (\d+)ms \(attempt (\d+)\)/.exec(entry)
+    return match ? [[Number(match[1]), Number(match[2])]] : []
+  })
+
+  await waitFor(() => delays().length >= 5, 'expected five reconnect delays')
+  await stop()
+  assert.deepEqual(delays().slice(0, 5), [[40, 1], [120, 2], [130, 3], [104, 4], [40, 1]])
+  assert.equal(logs.filter((entry) => entry.includes('authenticated as')).length, 1)
+})
+
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  test(`CLI child exits naturally with code 0 on ${signal}`, async (t) => {
+    const relay = createRelayServer({
+      bind: '127.0.0.1',
+      port: 0,
+      token: TOKEN,
+      authTimeoutMs: 2000,
+      heartbeatMs: 60_000,
+      log: () => {}
+    })
+    const addr = await relay.listen()
+    t.after(() => relay.server.listening ? relay.close() : undefined)
+
+    const env = {
+      ...process.env,
+      ORCA_TUNNEL_RELAY_HOST: `${addr.host}:${addr.port}`,
+      ORCA_TUNNEL_SERVER_ID: 'cli-headless',
+      ORCA_TUNNEL_TOKEN: TOKEN,
+      ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: '1'
+    }
+
+    const child = spawn(process.execPath, [DAEMON_PATH], {
+      env,
+      stdio: ['ignore', 'ignore', 'pipe']
+    })
+    const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })))
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      await exited
+    })
+    let stderr = ''
+    child.stderr.on('data', (c) => {
+      stderr += c.toString()
+    })
+
+    await waitFor(() => stderr.includes('authenticated as cli-headless'), 'child did not authenticate')
+    if (signal === 'SIGTERM') {
+      await relay.close()
+      await waitFor(() => stderr.includes('reconnect in'), 'child did not schedule reconnect after relay drop')
+      assert.equal(child.exitCode, null)
+    }
+    child.kill(signal)
+    await waitFor(() => child.exitCode !== null || child.signalCode !== null, 'child did not exit')
+    assert.deepEqual(await exited, { code: 0, signal: null })
+    await waitFor(() => relay._bridges.size === 0, 'relay still has a bridge peer after shutdown')
+  })
+}
 
 test('abort during reconnect wait settles without leaking signal listeners', async () => {
   const beforeSigint = process.listenerCount('SIGINT')
@@ -516,10 +820,11 @@ function createTlsBridgePeer(fixtures) {
   }
 }
 
-test('wss dial uses TLS with trusted CA, correct Host, and never falls back to plaintext', async () => {
+test('wss dial uses TLS with trusted CA, correct Host, and upstream keepalive', async (t) => {
   const fixtures = makeTlsFixtures()
   const peer = createTlsBridgePeer(fixtures)
   const port = await peer.listen()
+  const keepAlive = recordKeepAlive(t, tls, (options) => options.port === port)
   const cfg = loadBridgeConfig({
     ORCA_TUNNEL_RELAY_HOST: `127.0.0.1:${port}`,
     ORCA_TUNNEL_SERVER_ID: 'tls-ok',
@@ -538,6 +843,7 @@ test('wss dial uses TLS with trusted CA, correct Host, and never falls back to p
   }
   assert.equal(peer.seen.host, `127.0.0.1:${port}`)
   assert.equal(peer.seen.sawToken, true)
+  assert.deepEqual(keepAlive, [[true, 15_000]])
   ac.abort()
   await p
   await peer.close()

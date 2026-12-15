@@ -89,7 +89,7 @@ orca plugin update super3kl.orca-tunnel
 # `orca plugin update --all` 会更新本机全部已安装插件（不只本插件）。
 ```
 
-在 **Orca Tunnel** 面板中：填写 **Relay host**（如 `orca.example.com`）、**Server ID**（每机唯一）、保存 Bearer token，然后点 **Connect**。可用 **Generate Desktop / Mobile**、扫描 QR，或将 `orca://pair?code=…` 粘贴到改写配对。随时切换 **EN / 中文**；点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.0`），并验证 `GET /api/servers` 鉴权。
+在 **Orca Tunnel** 面板中：填写 **Relay host**（如 `orca.example.com`）、**Server ID**（每机唯一）、保存 Bearer token，然后点 **Connect**。可用 **Generate Desktop / Mobile**、扫描 QR，或将 `orca://pair?code=…` 粘贴到改写配对。随时切换 **EN / 中文**；点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.1`），并验证 `GET /api/servers` 鉴权。
 
 本地开发加载（交互式审批）：
 
@@ -114,6 +114,16 @@ bash deploy/bridge/install-bridge.sh --dry-run
 
 环境文件：`/etc/orca-tunnel/orca-tunnel-bridge.env`（`0600`；覆盖需加 `--force`）。单元名：`orca-tunnel-bridge`。可选：`--local-port`、`--prefix`。环境变量：`ORCA_TUNNEL_RELAY_HOST`、`ORCA_TUNNEL_SERVER_ID`、`ORCA_TUNNEL_TOKEN`、`ORCA_TUNNEL_LOCAL_PORT`、`ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK`（仅当为 `1` 时允许回环明文 `ws://`）。
 
+无头桥接使用中继下发的心跳间隔，限制在 1–60 秒，缺省为 20 秒。发出 ping 后一个心跳间隔内没有收到合法桥接帧，或持续无入站帧达到 2.5 倍心跳间隔与 15 秒中的较大值，桥接就会重连。
+
+| 可选桥接环境变量 | 默认值（毫秒） | 有效范围（毫秒） |
+| --- | ---: | ---: |
+| `ORCA_TUNNEL_KEEPALIVE_MS`（TCP 保活初始等待） | 15000 | 1000–120000 |
+| `ORCA_TUNNEL_CONNECT_TIMEOUT_MS`（TCP/TLS/WebSocket 握手） | 15000 | 100–120000 |
+| `ORCA_TUNNEL_AUTH_TIMEOUT_MS`（发出认证请求后） | 10000 | 100–120000 |
+
+未设置或超出范围时使用默认值。
+
 ## 多机总览 API（`GET /api/servers`）
 
 需要 `Authorization: Bearer <ORCA_TUNNEL_TOKEN>`（常量时间 SHA-256 比较）。响应带 `Cache-Control: no-store`。缺失/错误 token → `401`；非 `GET` → `405`。
@@ -129,7 +139,7 @@ bash deploy/bridge/install-bridge.sh --dry-run
       "connectedAt": 0,
       "lastSeenAt": 0,
       "activeSessions": 0,
-      "meta": { "platform": "darwin", "version": "0.3.0", "mode": "plugin" }
+      "meta": { "platform": "darwin", "version": "0.3.1", "mode": "plugin" }
     }
   ]
 }
