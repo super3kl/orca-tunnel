@@ -38,6 +38,42 @@ export type RelayConfig = {
 
 export const PLUGIN_VERSION = '0.3.1'
 
+export type UpdatePrefs = { checkUpdates: boolean; ignoredVersion: string | null }
+
+export type UpdateVersion = {
+  version: string
+  kind: 'release' | 'tag'
+  summary?: string
+}
+
+export type UpdateView = UpdatePrefs & {
+  currentVersion: string
+  source: 'github' | 'fleet' | 'unavailable'
+  latestVersion: string | null
+  /** Only GitHub entries, never versions inferred from the relay. */
+  versions: UpdateVersion[]
+  checkedAt: number | null
+  checking: boolean
+  stale: boolean
+  errorCode?: MessageKey
+  retryAt?: number
+  /** When the panel should refresh its local view (not a network check). */
+  expiresAt?: number
+}
+
+export function isStableVersion(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 31 &&
+    /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(value)
+}
+
+export const GITHUB_REPO = 'super3kl/orca-tunnel'
+
+export function versionLink(item: UpdateVersion): string | undefined {
+  if (!isStableVersion(item.version)) return undefined
+  const path = item.kind === 'release' ? 'releases/tag' : 'tree'
+  return `https://github.com/${GITHUB_REPO}/${path}/v${item.version}`
+}
+
 export type BridgeNodeMeta = {
   platform?: 'darwin' | 'linux' | 'win32' | 'other'
   version?: string
@@ -160,7 +196,8 @@ export const DEFAULT_CONFIG: RelayConfig = {
 }
 
 export const STORAGE_KEYS = {
-  config: 'orcaTunnel.config'
+  config: 'orcaTunnel.config',
+  updates: 'orcaTunnel.updates.v1'
 } as const
 
 export const SECRET_KEYS = {
@@ -640,6 +677,9 @@ export function localizeBridgeState(state: BridgeState, locale: Locale): BridgeS
 declare module 'orca' {
   interface PluginRequests {
     'orcaTunnel.getState': { output: BridgeState }
+    'orcaTunnel.getUpdates': { output: UpdateView }
+    'orcaTunnel.checkUpdates': { output: UpdateView }
+    'orcaTunnel.setUpdatePrefs': { input: Partial<UpdatePrefs>; output: UpdateView }
     'orcaTunnel.saveConfig': {
       input: Partial<RelayConfig>
       output: BridgeState
@@ -672,5 +712,6 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'orcaTunnel.state': BridgeState
+    'orcaTunnel.updatesChanged': Record<string, never>
   }
 }

@@ -18,10 +18,12 @@ import {
   Heading,
   Image,
   Input,
+  Link,
   plugin,
   read,
   RelativeTime,
   Row,
+  Select,
   set,
   Spinner,
   Stack,
@@ -42,8 +44,16 @@ import {
 } from './i18n.ts'
 import {
   clientEndpointFor,
+  compareVersions,
+  GITHUB_REPO,
+  isStableVersion,
   localizeFleetResult,
+  PLUGIN_VERSION,
   statusLabel,
+  versionLink,
+  type UpdatePrefs,
+  type UpdateView,
+  type FleetServerNode,
   type BridgeState,
   type BridgeStatus,
   type DiagnoseResult,
@@ -77,6 +87,82 @@ const fleet = atom<FleetResult | null>(null)
 const fleetLoading = atom(false)
 const selectedEndpoint = atom('')
 const fleetAutoRefresh = atom(false)
+const FLEET_PAGE_SIZE = 20
+const fleetPage = atom(0)
+
+const updates = atom<UpdateView | null>(null)
+const updateError = atom<MessageKey | null>(null)
+const updatesOpen = atom(false)
+const selectedVersion = atom('')
+const managedNode = atom('')
+const confirmedDowngrade = atom('')
+let updateSeq = 0
+let updateExpiry: ReturnType<typeof setTimeout> | undefined
+let retryExpiry: ReturnType<typeof setTimeout> | undefined
+
+// Recheck on every render too: timers can be delayed while a panel is suspended.
+function currentUpdates(): UpdateView | null {
+  const cached = read(updates)
+  if (!cached) return null
+  const now = Date.now()
+  const view = { ...cached }
+  if (view.retryAt != null && view.retryAt <= now) {
+    delete view.retryAt
+    if (view.errorCode === 'updates.rateLimited') delete view.errorCode
+  }
+  if (view.expiresAt != null && view.expiresAt <= now) {
+    delete view.expiresAt
+    view.source = 'unavailable'
+    view.latestVersion = null
+    view.stale = view.versions.length > 0
+  }
+  return view
+}
+
+function clearUpdateTimers() {
+  clearTimeout(updateExpiry)
+  clearTimeout(retryExpiry)
+}
+
+function scheduleUpdateDeadlines() {
+  clearUpdateTimers()
+  const view = currentUpdates()
+  if (!view || !panelSignal || panelSignal.aborted) return
+  const arm = (at: number) => setTimeout(() => {
+    if (!panelSignal || panelSignal.aborted) return
+    // Revoke expired advice locally before waiting on any RPC. Preserve the
+    // other deadline even if the worker is slow, unavailable or returns an error.
+    set(updates, currentUpdates())
+    scheduleUpdateDeadlines()
+    if (Date.now() >= at) void loadUpdates()
+  }, Math.max(1, Math.min(86_400_000, at - Date.now())))
+  if (view.retryAt != null) retryExpiry = arm(view.retryAt)
+  if (view.expiresAt != null) updateExpiry = arm(view.expiresAt)
+}
+
+async function loadUpdates(action: 'read' | 'check' | Partial<UpdatePrefs> = 'read'): Promise<void> {
+  const seq = ++updateSeq
+  try {
+    const view = await (action === 'read' ? plugin.request('orcaTunnel.getUpdates') :
+      action === 'check' ? plugin.request('orcaTunnel.checkUpdates') :
+      plugin.request('orcaTunnel.setUpdatePrefs', action))
+    if (seq !== updateSeq || panelSignal?.aborted) return
+    const previous = read(updates)
+    set(updateError, null)
+    set(updates, view)
+    if (view.source !== previous?.source || !view.versions.some(v => v.version === read(selectedVersion))) {
+      set(selectedVersion, '')
+      set(confirmedDowngrade, '')
+    }
+  } catch {
+    if (seq !== updateSeq || panelSignal?.aborted) return
+    const previous = currentUpdates()
+    if (previous) set(updates, { ...previous, checking: false })
+    set(updateError, 'updates.rpcFailed')
+  } finally {
+    if (seq === updateSeq) scheduleUpdateDeadlines()
+  }
+}
 
 const draftRelayHost = atom('')
 const draftServerId = atom('')
@@ -173,6 +259,9 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
   set(configuredLocale, state.config.locale)
 
   if (fleetContextChanged) {
+    set(fleetPage, 0)
+    set(managedNode, '')
+    set(confirmedDowngrade, '')
     fleetContextGen++
     fleetRequestSeq++
     set(fleetLoading, false)
@@ -375,6 +464,15 @@ function syncFleetAutoRefresh(enabled: boolean): void {
 
 export function setup(ctx: PanelContext): () => void {
   panelSignal = ctx.signal
+  clearUpdateTimers()
+  set(fleetPage, 0)
+  set(selectedVersion, '')
+  set(managedNode, '')
+  set(confirmedDowngrade, '')
+  set(updatesOpen, false)
+  set(updates, null)
+  ctx.subscriptions.push(plugin.on('orcaTunnel.updatesChanged', () => void loadUpdates()))
+  void loadUpdates()
   fleetRequestSeq = 0
   fleetContextGen = 0
   diagnoseRequestSeq = 0
@@ -408,6 +506,8 @@ export function setup(ctx: PanelContext): () => void {
   return () => {
     if (panelSignal === ctx.signal) {
       panelSignal = null
+      updateSeq++
+      clearUpdateTimers()
       fleetRequestSeq++
       fleetContextGen++
       diagnoseRequestSeq++
@@ -515,6 +615,8 @@ export default function Panel() {
 
       <DiagnoseCard locale={locale} />
 
+      <UpdatesCard locale={locale} />
+
       <FleetCard locale={locale} />
 
       <Card title={t(locale, 'card.settings.title')} description={t(locale, 'card.settings.desc')}>
@@ -585,6 +687,12 @@ export default function Panel() {
               </Row>
             </Stack>
           )}
+          <Switch
+            label={t(locale, 'settings.checkUpdates')}
+            checked={read(updates)?.checkUpdates ?? false}
+            onChange={checkUpdates => void loadUpdates({ checkUpdates })}
+          />
+          <Text size="xs" muted>{t(locale, 'settings.updatePrivacy')}</Text>
         </Stack>
       </Card>
 
@@ -928,6 +1036,140 @@ function PairingCard({ locale }: { locale: Locale }) {
   )
 }
 
+function selectedItem(view: UpdateView | null) {
+  return view?.versions.find(v => v.version === read(selectedVersion)) ?? view?.versions[0]
+}
+
+function UpdatesCard({ locale }: { locale: Locale }) {
+  const view = currentUpdates()
+  const current = view?.currentVersion ?? PLUGIN_VERSION
+  const latest = view?.latestVersion
+  const ignored = view?.ignoredVersion
+  const selected = selectedItem(view)
+  const error = read(updateError) ?? view?.errorCode
+  const newer = latest && compareVersions(latest, current) === 1 && latest !== ignored
+  return (
+    <Card title={t(locale, 'updates.title')}>
+      <Stack gap="xs">
+        <Row gap="xs" wrap align="center">
+          <Text size="sm">{t(locale, 'updates.current', { version: current })}</Text>
+          {latest && view?.source === 'github' ? (
+            <Badge tone={newer ? 'accent' : 'neutral'}>{t(locale, 'updates.latest', { version: latest })}</Badge>
+          ) : (
+            <Text size="xs" muted>{latest ? t(locale, 'updates.fleet', { version: latest }) : t(locale, 'updates.unavailable')}</Text>
+          )}
+          {ignored ? (
+            <>
+              <Text size="xs" muted>{t(locale, 'updates.ignored', { version: ignored })}</Text>
+              <Button size="xs" variant="ghost" onPress={() => void loadUpdates({ ignoredVersion: null })}>
+                {t(locale, 'updates.restore')}
+              </Button>
+            </>
+          ) : null}
+        </Row>
+        <Row gap="xs" wrap align="center">
+          <Text size="xs" muted>{t(locale, view?.checkedAt != null ? 'updates.checked' : 'updates.never')}</Text>
+          {view?.checkedAt != null ? <RelativeTime at={view.checkedAt} format="short" muted /> : null}
+          <Button size="sm" variant="outline" disabled={view?.checking || !!view?.retryAt}
+            onPress={() => void loadUpdates('check')}>
+            {t(locale, view?.checking ? 'updates.checking' : 'updates.check')}
+          </Button>
+        </Row>
+        {error ? <Text size="xs" tone="warning">{t(locale, error)}</Text> : null}
+        {view?.retryAt ? <Text size="xs">{t(locale, 'updates.retry', { time: new Date(view.retryAt).toLocaleString(locale) })}</Text> : null}
+        {view?.stale ? <Text size="xs" tone="warning">{t(locale, 'updates.stale')}</Text> : null}
+        <Collapsible title={t(locale, 'updates.details')} open={read(updatesOpen)} onChange={open => {
+          set(updatesOpen, open)
+          set(confirmedDowngrade, '')
+        }}>
+          {view && selected ? (
+            <Stack gap="xs">
+              <Select label={t(locale, 'updates.target')} value={selected.version}
+                options={view.versions.map(({ version }) => ({ label: `v${version}`, value: version }))}
+                onChange={value => {
+                  set(selectedVersion, value)
+                  set(confirmedDowngrade, '')
+                }} />
+              <Link href={versionLink(selected)}>{t(locale, 'updates.github')}</Link>
+              <Text size="xs">{selected.kind === 'tag' ? t(locale, 'updates.tag') : selected.summary || t(locale, 'updates.noNotes')}</Text>
+              {view.source === 'github' && selected.version !== ignored && compareVersions(selected.version, current) === 1 ? (
+                <Button size="xs" variant="ghost" onPress={() => void loadUpdates({ ignoredVersion: selected.version })}>
+                  {t(locale, 'updates.ignore', { version: selected.version })}
+                </Button>
+              ) : null}
+              <UpgradeGuide locale={locale} />
+            </Stack>
+          ) : <Text size="xs" muted>{t(locale, 'updates.needGithub')}</Text>}
+        </Collapsible>
+      </Stack>
+    </Card>
+  )
+}
+
+function UpgradeGuide({ locale, node }: { locale: Locale; node?: FleetServerNode }) {
+  const view = currentUpdates()
+  // Never interpolate a relay-supplied target (including the Fleet maximum).
+  const target = view?.source === 'github' && !view.stale ? selectedItem(view)?.version : null
+  const current = node ? node.meta?.version : view?.currentVersion
+  const platform = node?.meta?.platform
+  const plugin = !node || node.meta?.mode === 'plugin'
+  const sessions = node?.activeSessions ?? read(activeSessions)
+  const info = (key: MessageKey) => <Text size="xs">{t(locale, key)}</Text>
+  function instructions() {
+    const unix = platform === 'darwin' || platform === 'linux'
+    const supported = plugin ? unix || platform === 'win32' : unix && node.meta?.mode === 'headless'
+    if (!isStableVersion(current) || (node && !supported)) return info('updates.verify')
+    if (!isStableVersion(target)) return info('updates.needGithub')
+    if (!plugin && platform === 'darwin' && !(current === '0.3.0' && target === '0.3.1')) {
+      return info('updates.macUnsupported')
+    }
+    const downgrade = compareVersions(target, current) === -1
+    if (downgrade && !read(selectedVersion)) return info('updates.ahead')
+    const confirmation = `${node?.serverId ?? ''}:${current}:${target}`
+    if (downgrade && read(confirmedDowngrade) !== confirmation) {
+      return (
+        <Callout tone="warning" title={t(locale, 'updates.downgrade', { version: target })}>
+          <Button size="sm" variant="outline" onPress={() => set(confirmedDowngrade, confirmation)}>
+            {t(locale, 'updates.confirm')}
+          </Button>
+        </Callout>
+      )
+    }
+    const mac = 'bash deploy/bridge/upgrade-macos-bridge.sh --git-repo . --git-ref v0.3.1'
+    return (
+      <Stack gap="xs">
+        {info('updates.copy')}
+        {plugin ? (
+          <>
+            <Input label={t(locale, 'updates.list')} value="orca plugin list --environment local --json" />
+            {info('updates.plugin')}
+            {!downgrade ? <Input label={t(locale, 'updates.follow')} value="orca plugin update super3kl.orca-tunnel --environment local" /> : null}
+            <Input label={t(locale, 'updates.install')} value={`orca plugin install ${GITHUB_REPO}@v${target} --environment local`} />
+          </>
+        ) : platform === 'darwin' ? (
+          <>
+            {info('updates.mac')}
+            <Input label={t(locale, 'updates.dryRun')} value={`${mac} --dry-run`} />
+            <Input label={t(locale, 'updates.apply')} value={`${mac} --confirm-oob-channel`} />
+          </>
+        ) : (
+          <>
+            {info('updates.linux')}
+            <Input label={t(locale, 'updates.commit')} value={`git rev-parse --verify 'v${target}^{commit}'`} />
+            <Input label={t(locale, 'updates.service')} value="systemctl show orca-tunnel-bridge -p FragmentPath -p WorkingDirectory -p ActiveState" />
+          </>
+        )}
+      </Stack>
+    )
+  }
+  return (
+    <Stack gap="xs">
+      {sessions > 0 ? <Text size="xs" tone="warning">{t(locale, 'updates.active', { count: sessions })}</Text> : null}
+      {instructions()}
+    </Stack>
+  )
+}
+
 function platformLabel(locale: Locale, platform?: string): string {
   switch (platform) {
     case 'darwin':
@@ -953,6 +1195,16 @@ function FleetCard({ locale }: { locale: Locale }) {
   const copyTarget = read(selectedEndpoint)
   const configured = tokenSet && Boolean(host)
   const auto = read(fleetAutoRefresh)
+  const pages = snapshot?.ok ? Math.ceil(snapshot.servers.length / FLEET_PAGE_SIZE) : 0
+  const page = Math.min(read(fleetPage), Math.max(0, pages - 1))
+  const changePage = (next: number) => {
+    set(fleetPage, next)
+    set(managedNode, '')
+    set(confirmedDowngrade, '')
+    set(selectedEndpoint, '')
+  }
+  const view = currentUpdates()
+  const target = view?.source === 'github' ? selectedItem(view)?.version : view?.latestVersion
 
   return (
     <Card title={t(locale, 'card.fleet.title')} description={t(locale, 'card.fleet.desc')}>
@@ -1019,12 +1271,26 @@ function FleetCard({ locale }: { locale: Locale }) {
           />
         ) : snapshot && snapshot.ok ? (
           <Stack gap="xs">
-            {snapshot.servers.map((node) => {
+            {pages > 1 ? (
+              <Row justify="between" align="center" wrap gap="xs">
+                <Button size="xs" variant="outline" disabled={page === 0} onPress={() => changePage(page - 1)}>
+                  {t(locale, 'fleet.previous')}
+                </Button>
+                <Text size="xs" muted>{t(locale, 'fleet.page', { page: page + 1, pages })}</Text>
+                <Button size="xs" variant="outline" disabled={page + 1 === pages} onPress={() => changePage(page + 1)}>
+                  {t(locale, 'fleet.next')}
+                </Button>
+              </Row>
+            ) : null}
+            {snapshot.servers.slice(page * FLEET_PAGE_SIZE, (page + 1) * FLEET_PAGE_SIZE).map((node) => {
               const isLocal = Boolean(localServerId) && node.serverId === localServerId
               const ep =
                 node.endpoint ?? clientEndpointFor({ relayHost: host, serverId: node.serverId })
               const connectedMs = Math.max(0, snapshot.serverTime - node.connectedAt)
               const plat = platformLabel(locale, node.meta?.platform)
+              const version = node.meta?.version
+              const behind = isStableVersion(version) && isStableVersion(target) && compareVersions(version, target) === -1
+              const open = read(managedNode) === node.serverId
               return (
                 <Box
                   key={node.serverId}
@@ -1042,9 +1308,9 @@ function FleetCard({ locale }: { locale: Locale }) {
                         <Badge tone="accent">{t(locale, 'fleet.thisMachine')}</Badge>
                       ) : null}
                       {plat ? <Badge tone="neutral">{plat}</Badge> : null}
-                      {node.meta?.version ? (
-                        <Badge tone="neutral">v{node.meta.version}</Badge>
-                      ) : null}
+                      <Badge tone={behind ? 'warning' : 'neutral'}>
+                        {behind ? `${version} → ${target}` : isStableVersion(version) ? `v${version}` : t(locale, 'updates.unknown')}
+                      </Badge>
                       {node.meta?.mode === 'headless' ? (
                         <Badge tone="warning">{t(locale, 'fleet.modeHeadless')}</Badge>
                       ) : node.meta?.mode === 'plugin' ? (
@@ -1082,6 +1348,12 @@ function FleetCard({ locale }: { locale: Locale }) {
                       </Button>
                     </Row>
                   ) : null}
+                  <Collapsible title={t(locale, 'updates.manage')} open={open} onChange={expanded => {
+                    set(managedNode, expanded ? node.serverId : '')
+                    set(confirmedDowngrade, '')
+                  }}>
+                    {open ? <UpgradeGuide locale={locale} node={node} /> : null}
+                  </Collapsible>
                 </Box>
               )
             })}
