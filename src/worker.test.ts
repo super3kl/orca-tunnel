@@ -1,4 +1,5 @@
 import http from 'node:http'
+import type { JsonValue } from 'orca'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 // @ts-expect-error no local typings for ws wrapper
 import { WebSocket, WebSocketServer } from '../server/node_modules/ws/wrapper.mjs'
@@ -1900,6 +1901,265 @@ test('F5: cancelled connect/reconnect promises settle; sockets and timers clear'
       }
     }
     await new Promise<void>((r) => silentWss.close(() => silent.close(() => r())))
+  }
+})
+
+test('updates are opt-in; Fleet refreshes are local to this relay and never check GitHub', async () => {
+  const urls: string[] = []
+  setWorkerOptions({ fetchImpl: async url => {
+    urls.push(String(url))
+    return Response.json({ ok: true, serverTime: 1, uptimeMs: 1, servers: [{
+      serverId: 'sample', connectedAt: 1, lastSeenAt: 1, activeSessions: 1, meta: { version: '0.3.9' }
+    }] })
+  } })
+  const host = mockHost({ storage: { 'orcaTunnel.updates.v1': { checkUpdates: 'yes' } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const initial = await worker.request('orcaTunnel.getUpdates')
+    assert.equal(initial.checkUpdates, false)
+    assert.equal(initial.source, 'unavailable')
+    assert.equal(urls.length, 0)
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    await worker.request('orcaTunnel.saveConfig', { relayHost: 'localhost:1' })
+    for (let i = 0; i < 3; i++) {
+      await worker.request('orcaTunnel.fetchFleet')
+      const view = await worker.request('orcaTunnel.getUpdates')
+      assert.equal(view.source, 'fleet')
+      assert.equal(view.latestVersion, '0.3.9')
+      assert.deepEqual(view.versions, [])
+    }
+    assert.equal((await worker.request('orcaTunnel.setUpdatePrefs', { ignoredVersion: '0.3.9' })).ignoredVersion, null)
+    await worker.request('orcaTunnel.saveConfig', { relayHost: 'localhost:2' })
+    assert.equal((await worker.request('orcaTunnel.getUpdates')).source, 'unavailable')
+    await worker.request('orcaTunnel.fetchFleet')
+    assert.equal((await worker.request('orcaTunnel.getUpdates')).source, 'fleet')
+    await worker.request('orcaTunnel.clearToken')
+    assert.equal((await worker.request('orcaTunnel.getUpdates')).source, 'unavailable')
+    assert.equal(urls.length, 4)
+    assert.ok(urls.every(url => url.endsWith('/api/servers')))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('single-flight manual checks and isolated preferences survive reload, restore and newer releases', async () => {
+  let version = '0.3.2'
+  const calls: string[] = []
+  const fetchImpl: typeof fetch = async (url, init) => {
+    calls.push(JSON.stringify([url, init]))
+    return Response.json(String(url).includes('/releases?') ? [{ tag_name: `v${version}` }, { tag_name: 'v0.3.0' }] : [])
+  }
+  setWorkerOptions({ fetchImpl })
+  const host = mockHost({ secrets: { 'orcaTunnel.token': TOKEN },
+    storage: { 'orcaTunnel.config': { relayHost: 'localhost:1', serverId: SERVER_ID } } })
+  const worker = await mountWorker(main, { host })
+  try {
+    const before = await worker.request('orcaTunnel.getState')
+    assert.equal((await worker.request('orcaTunnel.getUpdates')).checkUpdates, false)
+    assert.equal(calls.length, 0)
+    const checks = await Promise.all([worker.request('orcaTunnel.checkUpdates'), worker.request('orcaTunnel.checkUpdates')])
+    assert.equal(calls.length, 2)
+    assert.ok(checks.every(v => v.latestVersion === version && !v.checking))
+    for (const value of [TOKEN, SERVER_ID, 'localhost', 'Authorization', 'Bearer', 'pairing']) {
+      assert.ok(calls.every(call => !call.includes(value)))
+    }
+    for (const ignoredVersion of ['0.3.0', '0.3.1', '0.3.99', 'v0.3.2', '0.3.2;id']) {
+      assert.equal((await worker.request('orcaTunnel.setUpdatePrefs', { ignoredVersion })).ignoredVersion, null)
+    }
+    await worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: true, ignoredVersion: version })
+    assert.equal(calls.length, 2, 'no auto-check during the TTL')
+    assert.ok(worker.posts.some(p => p.event === 'orcaTunnel.updatesChanged'))
+    assert.deepEqual(await worker.request('orcaTunnel.getState'), before)
+    assert.equal(worker.posts.filter(p => p.event === 'orcaTunnel.state').length, 1)
+    assert.equal(host.callsOf('settings.set').length, 0)
+    assert.equal(host.callsOf('notifications.show').length, 0)
+    assert.equal(JSON.stringify(host.data().storage['orcaTunnel.updates.v1']).includes(TOKEN), false)
+  } finally {
+    await worker.deactivate()
+  }
+  setWorkerOptions({ fetchImpl })
+  const reloaded = await mountWorker(main, { host: mockHost({ storage: host.data().storage as Record<string, never> }) })
+  try {
+    const restored = await reloaded.request('orcaTunnel.getUpdates')
+    assert.equal(restored.checkUpdates, true)
+    assert.equal(restored.ignoredVersion, version)
+    assert.equal(calls.length, 2)
+    const checked = await reloaded.request('orcaTunnel.checkUpdates')
+    assert.equal(checked.latestVersion, version)
+    assert.equal(checked.ignoredVersion, version)
+    assert.equal((await reloaded.request('orcaTunnel.setUpdatePrefs', { ignoredVersion: null })).ignoredVersion, null)
+    await reloaded.request('orcaTunnel.setUpdatePrefs', { ignoredVersion: version })
+    version = '0.3.10'
+    assert.equal((await reloaded.request('orcaTunnel.checkUpdates')).ignoredVersion, null)
+    assert.equal(calls.length, 6)
+  } finally {
+    await reloaded.deactivate()
+  }
+})
+
+test('enabling checks starts one silent request; switching off and deactivation abort without chasing Tags', async () => {
+  const signals: AbortSignal[] = []
+  setWorkerOptions({ fetchImpl: async (_url, init) => new Promise<Response>((_, reject) => {
+    const signal = init!.signal!
+    signals.push(signal)
+    signal.addEventListener('abort', () => reject(signal.reason))
+  }) })
+  const worker = await mountWorker(main)
+  try {
+    const enabled = await worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: true })
+    assert.equal(enabled.checking, true)
+    const joined = worker.request('orcaTunnel.checkUpdates')
+    assert.equal(signals.length, 1)
+    await worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: false })
+    assert.equal(signals[0]?.aborted, true)
+    assert.equal((await joined).checking, false)
+    assert.equal(signals.length, 1)
+    const pending = worker.request('orcaTunnel.checkUpdates')
+    assert.equal((await worker.request('orcaTunnel.getUpdates')).checking, true)
+    await worker.deactivate()
+    await pending
+    assert.equal(signals[1]?.aborted, true)
+    assert.equal(signals.length, 2)
+    assert.equal(worker.host.callsOf('notifications.show').length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('persisted opt-in runs once at startup, respects rate limits across reload and clears the timer when disabled', async () => {
+  const timers = installTimerProbe()
+  let calls = 0
+  const fetchImpl = async () => {
+    calls++
+    return new Response(null, { status: 403, headers: { 'Retry-After': '300' } })
+  }
+  const host = mockHost({ storage: { 'orcaTunnel.updates.v1': { checkUpdates: true, ignoredVersion: null } } })
+  setWorkerOptions({ fetchImpl })
+  const worker = await mountWorker(main, { host })
+  try {
+    await waitFor(() => timers.pendingMs().some(ms => ms > 60_000), 1000, 'automatic check timer')
+    const data = await worker.request('orcaTunnel.getUpdates')
+    assert.equal(data.checking, false)
+    assert.equal(data.errorCode, 'updates.rateLimited')
+    assert.ok(data.retryAt! > Date.now())
+    assert.equal(calls, 1)
+    assert.equal(host.callsOf('notifications.show').length, 0)
+  } finally {
+    await worker.deactivate()
+    timers.restore()
+  }
+  setWorkerOptions({ fetchImpl })
+  const reloadedTimers = installTimerProbe()
+  const reloaded = await mountWorker(main, { host: mockHost({ storage: host.data().storage as Record<string, never> }) })
+  try {
+    assert.ok(reloadedTimers.pendingMs().some(ms => ms > 60_000))
+    const data = await reloaded.request('orcaTunnel.checkUpdates')
+    assert.equal(data.errorCode, 'updates.rateLimited')
+    assert.equal(calls, 1)
+    await reloaded.request('orcaTunnel.setUpdatePrefs', { checkUpdates: false })
+    assert.ok(!reloadedTimers.pendingMs().some(ms => ms > 60_000))
+  } finally {
+    await reloaded.deactivate()
+    reloadedTimers.restore()
+  }
+})
+
+test('P1-1: shutdown drains an opt-out queued behind a blocked opt-in before the next activation', async () => {
+  const writes: boolean[] = []
+  let persisted: unknown = null
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let requests = 0
+  const fetchImpl = async () => { requests++; return Response.json([]) }
+  const results = {
+    'storage.get': ({ key }: { key: string }) => ({ value: key === 'orcaTunnel.updates.v1' ? persisted : null }),
+    'storage.set': async ({ value }: { value: { checkUpdates: boolean } }) => {
+      writes.push(value.checkUpdates)
+      if (value.checkUpdates) await blocked
+      persisted = value
+      return { ok: true }
+    }
+  }
+  setWorkerOptions({ fetchImpl })
+  const worker = await mountWorker(main, { host: mockHost({ results }) })
+  try {
+    const enable = worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: true })
+    await waitFor(() => writes.length === 1, 1000, 'blocked opt-in')
+    const disable = worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: false })
+    // Use the module lifecycle directly: TestWorker waits for host.idle(), which
+    // would mask a premature return from deactivate while storage is blocked.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    let stopped = false
+    const stopping = workerDeactivate().then(() => { stopped = true })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(stopped, false)
+    assert.deepEqual(writes, [true])
+    release()
+    await stopping
+    assert.deepEqual(writes, [true, false])
+    assert.deepEqual(persisted, { checkUpdates: false, ignoredVersion: null })
+    await enable
+    assert.equal((await disable).checkUpdates, false)
+  } finally {
+    release()
+    await worker.deactivate()
+  }
+  setWorkerOptions({ fetchImpl })
+  const reloaded = await mountWorker(main, { host: mockHost({ results }) })
+  try {
+    assert.equal((await reloaded.request('orcaTunnel.getUpdates')).checkUpdates, false)
+    assert.equal(requests, 0)
+  } finally {
+    await reloaded.deactivate()
+  }
+})
+
+test('P1-2: malformed update storage never authorizes network access on activation', async () => {
+  let requests = 0
+  const corruptions: Array<Record<string, JsonValue>> = [
+    { tags: 'broken' },
+    { releases: { checkedAt: 1, items: [{ version: '9.0.0', excluded: 'true' }] } },
+    { tags: { checkedAt: 1, items: [{ version: '9.0.0', excluded: true }] } },
+    { retryAt: 'expired' }
+  ]
+  for (const corrupt of corruptions) {
+    setWorkerOptions({ fetchImpl: async () => { requests++; return Response.json([]) } })
+    const host = mockHost({ storage: {
+      'orcaTunnel.updates.v1': { checkUpdates: true, ignoredVersion: '0.4.0', ...corrupt }
+    } })
+    const worker = await mountWorker(main, { host })
+    try {
+      const view = await worker.request('orcaTunnel.getUpdates')
+      assert.equal(view.checkUpdates, false)
+      assert.equal(view.ignoredVersion, null)
+      assert.deepEqual(view.versions, [])
+      assert.equal(requests, 0)
+    } finally {
+      await worker.deactivate()
+    }
+  }
+})
+
+test('update storage errors fail closed without preventing activation or exposing host errors', async () => {
+  let calls = 0
+  setWorkerOptions({ fetchImpl: async () => { calls++; return Response.json([]) } })
+  const host = mockHost({ results: {
+    'storage.get': ({ key }: { key: string }) => {
+      if (key === 'orcaTunnel.updates.v1') throw new Error('unreadable')
+      return { value: null }
+    },
+    'storage.set': () => { throw new Error('unwritable') }
+  } })
+  const worker = await mountWorker(main, { host })
+  try {
+    assert.equal((await worker.request('orcaTunnel.getUpdates')).checkUpdates, false)
+    const failed = await worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: true })
+    assert.equal(failed.checkUpdates, false)
+    assert.equal(failed.errorCode, 'updates.storageFailed')
+    assert.equal(calls, 0)
+    assert.equal((await worker.request('orcaTunnel.getState')).status, 'stopped')
+  } finally {
+    await worker.deactivate()
   }
 })
 

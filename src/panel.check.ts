@@ -1,6 +1,17 @@
 import { defineCheck } from 'orca/testing'
+import { PLUGIN_VERSION, type UpdateView } from './protocol.ts'
 
 const NOW = 1_765_000_000_000
+
+export const github: UpdateView = {
+  currentVersion: PLUGIN_VERSION, latestVersion: '0.3.2', source: 'github',
+  versions: [
+    { version: '0.3.2', kind: 'release', summary: 'Sample release notes' },
+    { version: '0.3.1', kind: 'tag' },
+    { version: '0.3.0', kind: 'release' }
+  ],
+  checkUpdates: false, ignoredVersion: null, checking: false, stale: false, checkedAt: NOW
+}
 
 export default defineCheck({
   fresh: {},
@@ -26,6 +37,7 @@ export default defineCheck({
       autoConnect: false
     },
     requests: {
+      'orcaTunnel.getUpdates': github,
       'orcaTunnel.fetchFleet': {
         ok: true as const,
         serverTime: NOW,
@@ -97,6 +109,7 @@ export default defineCheck({
       autoConnect: false
     },
     requests: {
+      'orcaTunnel.getUpdates': { ...github, checkUpdates: true, ignoredVersion: '0.3.2' },
       'orcaTunnel.fetchFleet': {
         ok: true as const,
         serverTime: NOW,
@@ -180,6 +193,13 @@ export default defineCheck({
         pairingUrl:
           'orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzczovL29yY2EuZXhhbXBsZS5jb20vcy9kZXNrLTEiLCJkZXZpY2VUb2tlbiI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIiwiHB1ibGljS2V5QjY0IjoicCIsInNjb3BlIjoibW9iaWxlIn0',
         endpoint: 'wss://orca.example.com/s/desk-1'
+      }
+    }
+  },
+  offline: {
+    requests: {
+      'orcaTunnel.getUpdates': {
+        ...github, source: 'fleet', latestVersion: '0.3.3', stale: true, errorCode: 'updates.timeout'
       }
     }
   },

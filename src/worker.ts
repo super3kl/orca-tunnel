@@ -44,9 +44,13 @@ import {
   type FleetResult,
   type FleetServerNode,
   type FleetSnapshot,
-  type RelayConfig
+  type RelayConfig,
+  type UpdateView
 } from './protocol.ts'
 import { encodeQr } from './qr.ts'
+import {
+  checkForUpdates, nextCheckAt, restoreUpdates, UPDATE_TTL, updateView, type UpdateStore
+} from './update-checker.ts'
 import { validateServerId, validateToken } from './wire.mjs'
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -313,6 +317,7 @@ function invalidateFleetState(): void {
   fleetConfigGen++
   fleetReqSeq++
   lastFleet = null
+  updates?.invalidate()
   abortActiveFleetRequests()
   diagnoseConfigGen++
   diagnoseReqSeq++
@@ -1069,6 +1074,7 @@ async function fetchFleetSnapshot(gen: number): Promise<FleetResult> {
     }
     lastFleet = result
     publish(currentState())
+    updates?.invalidate()
     return localizeFleetResult(result, activeLocale())
   }
 
@@ -1449,19 +1455,141 @@ async function openStatusPanel(runCli: RunOrcaCli): Promise<string> {
   return summary
 }
 
+let updates: ReturnType<typeof registerUpdates> | null = null
+let stopping: Promise<void> | undefined
+
+/** Activation-local lifecycle. Never route these writes through persistConfig or ensureBridge. */
+function registerUpdates(orca: OrcaWorkerApi, gen: number, initial: UpdateStore) {
+  let store = initial
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let controller: AbortController | undefined
+  let flight: Promise<UpdateView> | undefined
+  let writes = Promise.resolve()
+  let errorCode: MessageKey | undefined
+  let autoNotBefore = 0
+  const active = () => !disposed && gen === activationGen
+  const view = () => updateView(store, lastFleet, Date.now(), !!flight, errorCode)
+  const invalidate = () => {
+    if (active()) orca.panels.post('orcaTunnel.updatesChanged', {})
+  }
+  const persist = () => {
+    const snapshot = store
+    // Admission is fenced by active() in the handlers. Once accepted, even a queued
+    // opt-out must reach storage before shutdown (and the next activation) completes.
+    writes = writes.then(async () => {
+      try {
+        await orca.storage.set(STORAGE_KEYS.updates, snapshot)
+      } catch {
+        if (store === snapshot) {
+          errorCode = 'updates.storageFailed'
+          store = { ...store, checkUpdates: false }
+          cancel()
+          invalidate()
+        }
+      }
+    })
+    return writes
+  }
+  function cancel() {
+    clearTimeout(timer)
+    controller?.abort()
+    controller = undefined
+    flight = undefined
+  }
+  function schedule() {
+    clearTimeout(timer)
+    if (!active() || !store.checkUpdates || flight) return
+    const delay = Math.max(nextCheckAt(store), autoNotBefore) - Date.now()
+    if (delay <= 0) {
+      void check(false)
+      return
+    }
+    timer = setTimeout(schedule, Math.min(delay, UPDATE_TTL))
+    timer.unref?.()
+  }
+  function check(manual: boolean): Promise<UpdateView> {
+    if (flight) return flight
+    if (!active() || (store.retryAt ?? 0) > Date.now()) return Promise.resolve(view())
+    controller = new AbortController()
+    const { signal } = controller
+    errorCode = undefined
+    flight = checkForUpdates(store, { manual, signal, fetch: workerOptions.fetchImpl })
+      .then(async result => {
+        if (!active() || signal.aborted) return
+        // Preserve preferences changed during the network round trip.
+        store = { ...result.store, checkUpdates: store.checkUpdates, ignoredVersion: store.ignoredVersion }
+        errorCode = result.errorCode
+        const latest = view()
+        if (latest.source === 'github' && latest.latestVersion && store.ignoredVersion &&
+            compareVersions(latest.latestVersion, store.ignoredVersion) === 1) {
+          store.ignoredVersion = null
+        }
+        // A failed check has no checkedAt. Avoid silent retry loops in this activation;
+        // successful responses use their own timestamps and manual checks bypass TTL.
+        autoNotBefore = result.errorCode || store.retryAt ? Date.now() + UPDATE_TTL : 0
+        await persist()
+      })
+      .finally(() => {
+        if (!active() || signal.aborted) return
+        controller = undefined
+        flight = undefined
+        invalidate()
+        schedule()
+      }).then(view)
+    invalidate()
+    return flight
+  }
+  orca.panels.handle('orcaTunnel.getUpdates', async () => view())
+  orca.panels.handle('orcaTunnel.checkUpdates', () => check(true))
+  orca.panels.handle('orcaTunnel.setUpdatePrefs', async input => {
+    if (!active()) return view()
+    const next = { ...store }
+    if (input?.ignoredVersion === null) next.ignoredVersion = null
+    else if (input?.ignoredVersion !== undefined) {
+      const current = view()
+      if (current.source !== 'github' || !current.versions.some(i => i.version === input.ignoredVersion) ||
+          compareVersions(input.ignoredVersion, PLUGIN_VERSION) !== 1) {
+        return { ...current, errorCode: 'updates.invalidVersion' as const }
+      }
+      next.ignoredVersion = input.ignoredVersion
+    }
+    if (typeof input?.checkUpdates === 'boolean') next.checkUpdates = input.checkUpdates
+    if (input?.checkUpdates === false) cancel()
+    if (errorCode === 'updates.storageFailed') errorCode = undefined
+    store = next
+    await persist()
+    invalidate()
+    schedule()
+    return view()
+  })
+  schedule()
+  return {
+    invalidate,
+    stop() {
+      cancel()
+      return writes
+    }
+  }
+}
+
 export default async function activate(
   orca: OrcaWorkerApi,
   options?: WorkerOptions
 ): Promise<void> {
+  const gen = ++activationGen
+  if (stopping) await stopping
+  if (gen !== activationGen) return
   if (options) {
     workerOptions = { ...workerOptions, ...options }
   }
   const runCli = activeRunOrcaCli()
   orcaRef = orca
   disposed = false
-  const gen = ++activationGen
 
-  const loaded = await loadPersistedSnapshot(orca)
+  const [loaded, updateStore] = await Promise.all([
+    loadPersistedSnapshot(orca),
+    orca.storage.get(STORAGE_KEYS.updates).then(raw => restoreUpdates(raw)).catch(() => restoreUpdates(null))
+  ])
   // Fence: deactivate() during pending persistence must leave ZERO registrations / sockets.
   if (disposed || gen !== activationGen) return
 
@@ -1490,6 +1618,7 @@ export default async function activate(
   })
 
   orca.panels.handle('orcaTunnel.getState', async () => currentState())
+  updates = registerUpdates(orca, gen, updateStore)
 
   orca.panels.handle('orcaTunnel.saveConfig', async (input) => {
     const prev = {
@@ -1736,21 +1865,32 @@ export default async function activate(
   }
 }
 
-export async function deactivate(): Promise<void> {
-  const req = beginQrRequest()
-  disposed = true
+export function deactivate(): Promise<void> {
+  // Fence even a new activation still waiting for the previous stop to drain.
   activationGen++
-  invalidateFleetState()
-  // Drain in-flight QR ops, then force-delete any credential file.
-  await enqueueQrOp(async () => {
-    await clearQrAssetLocked(req.gen, req.activation, { force: true })
-  })
-  if (bridge) {
-    await bridge.dispose()
-    bridge = null
-  }
-  orcaRef = null
-  lastState = null
-  cachedPluginKey = null
+  disposed = true
   workerOptions = {}
+  return stopping ??= stopWorker().finally(() => { stopping = undefined })
+}
+
+async function stopWorker(): Promise<void> {
+  const req = beginQrRequest()
+  const pendingWrites = updates?.stop()
+  updates = null
+  invalidateFleetState()
+  try {
+    // Drain in-flight QR ops, then force-delete any credential file.
+    await enqueueQrOp(async () => {
+      await clearQrAssetLocked(req.gen, req.activation, { force: true })
+    })
+    if (bridge) {
+      await bridge.dispose()
+      bridge = null
+    }
+    orcaRef = null
+    lastState = null
+    cachedPluginKey = null
+  } finally {
+    await pendingWrites
+  }
 }
