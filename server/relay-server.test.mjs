@@ -135,7 +135,7 @@ test('v0.3 auth meta is sanitized and exposed on /api/servers; invalid meta igno
 
     const health = await fetch(`http://${addr.host}:${addr.port}/health`)
     const healthBody = await health.json()
-    assert.deepEqual(healthBody, { ok: true, version: '0.3.1' })
+    assert.deepEqual(healthBody, { ok: true, version: '0.3.2' })
     assert.equal('servers' in healthBody, false)
 
     // Legacy bridge without meta still works
@@ -441,7 +441,7 @@ test('/health privacy — no bridges, serverIds, or tokens', async () => {
     const res = await fetch(`http://${addr.host}:${addr.port}/health`)
     assert.equal(res.status, 200)
     const body = await res.json()
-    assert.deepEqual(body, { ok: true, version: '0.3.1' })
+    assert.deepEqual(body, { ok: true, version: '0.3.2' })
     const text = JSON.stringify(body)
     assert.equal(text.includes(TOKEN), false)
     assert.equal(text.includes(SERVER_ID), false)
@@ -587,7 +587,7 @@ test('GET /api/servers lists sorted online nodes with connectedAt, lastSeenAt, a
     // /health still exposes zero serverIds while bridges are connected
     const healthRes = await fetch(`http://${addr.host}:${addr.port}/health`)
     const healthBody = await healthRes.json()
-    assert.deepEqual(healthBody, { ok: true, version: '0.3.1' })
+    assert.deepEqual(healthBody, { ok: true, version: '0.3.2' })
     const healthText = JSON.stringify(healthBody)
     assert.equal(healthText.includes('alpha-node'), false)
     assert.equal(healthText.includes('mid-node'), false)

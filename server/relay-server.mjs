@@ -21,7 +21,7 @@ import {
   WIRE_VERSION
 } from '../src/wire.mjs'
 
-const VERSION = '0.3.1'
+const VERSION = '0.3.2'
 const HEARTBEAT_CLOSE_GRACE_MS = 1000
 
 /**

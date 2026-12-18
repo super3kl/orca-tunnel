@@ -1943,11 +1943,11 @@ test('updates are opt-in; Fleet refreshes are local to this relay and never chec
 })
 
 test('single-flight manual checks and isolated preferences survive reload, restore and newer releases', async () => {
-  let version = '0.3.2'
+  let version = '0.3.3'
   const calls: string[] = []
   const fetchImpl: typeof fetch = async (url, init) => {
     calls.push(JSON.stringify([url, init]))
-    return Response.json(String(url).includes('/releases?') ? [{ tag_name: `v${version}` }, { tag_name: 'v0.3.0' }] : [])
+    return Response.json(String(url).includes('/releases?') ? [{ tag_name: `v${version}` }, { tag_name: 'v0.3.2' }, { tag_name: 'v0.3.0' }] : [])
   }
   setWorkerOptions({ fetchImpl })
   const host = mockHost({ secrets: { 'orcaTunnel.token': TOKEN },
@@ -1963,7 +1963,7 @@ test('single-flight manual checks and isolated preferences survive reload, resto
     for (const value of [TOKEN, SERVER_ID, 'localhost', 'Authorization', 'Bearer', 'pairing']) {
       assert.ok(calls.every(call => !call.includes(value)))
     }
-    for (const ignoredVersion of ['0.3.0', '0.3.1', '0.3.99', 'v0.3.2', '0.3.2;id']) {
+    for (const ignoredVersion of ['0.3.0', '0.3.1', '0.3.2', '0.3.99', 'v0.3.3', '0.3.3;id']) {
       assert.equal((await worker.request('orcaTunnel.setUpdatePrefs', { ignoredVersion })).ignoredVersion, null)
     }
     await worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: true, ignoredVersion: version })

@@ -13,7 +13,7 @@ TOKEN="${ORCA_TUNNEL_TOKEN:-}"
 BIND="${ORCA_TUNNEL_BIND:-127.0.0.1}"
 PORT="${ORCA_TUNNEL_PORT:-8787}"
 REF="${ORCA_TUNNEL_REF:-}"
-EXPECTED_VERSION="${ORCA_TUNNEL_EXPECTED_VERSION:-0.3.1}"
+EXPECTED_VERSION="${ORCA_TUNNEL_EXPECTED_VERSION:-0.3.2}"
 REPO_ROOT=""
 
 usage() {
@@ -411,7 +411,7 @@ if [[ "$UPGRADE" -eq 1 ]]; then
     if (typeof p.version === "string" && p.version.length > 0) process.stdout.write(p.version);
     else process.exit(2);
   ' "$STAGING/server/package.json")"; then
-    EXPECTED_VERSION="${ORCA_TUNNEL_EXPECTED_VERSION:-0.3.1}"
+    EXPECTED_VERSION="${ORCA_TUNNEL_EXPECTED_VERSION:-0.3.2}"
   fi
   echo "  expect: ${EXPECTED_VERSION}"
 

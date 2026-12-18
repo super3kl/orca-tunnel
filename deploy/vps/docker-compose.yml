@@ -4,7 +4,7 @@ services:
     build:
       context: ../..
       dockerfile: server/Dockerfile
-    image: orca-tunnel:0.3.1
+    image: orca-tunnel:0.3.2
     restart: unless-stopped
     environment:
       ORCA_TUNNEL_BIND: "0.0.0.0"
