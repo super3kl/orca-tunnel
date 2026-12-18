@@ -21,7 +21,7 @@ import {
   WIRE_VERSION
 } from '../../src/wire.mjs'
 
-const VERSION = '0.3.1'
+const VERSION = '0.3.2'
 const WS_CONNECTING = 0
 const WS_OPEN = 1
 const DEFAULT_HEARTBEAT_MS = 20_000
