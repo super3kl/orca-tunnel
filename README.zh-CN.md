@@ -120,7 +120,7 @@ sudo bash deploy/bridge/install-bridge.sh \
 bash deploy/bridge/install-bridge.sh --dry-run
 ```
 
-环境文件：`/etc/orca-tunnel/orca-tunnel-bridge.env`（`0600`；覆盖需加 `--force`）。单元名：`orca-tunnel-bridge`。可选：`--local-port`、`--prefix`。环境变量：`ORCA_TUNNEL_RELAY_HOST`、`ORCA_TUNNEL_SERVER_ID`、`ORCA_TUNNEL_TOKEN`、`ORCA_TUNNEL_LOCAL_PORT`、`ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK`（仅当为 `1` 时允许回环明文 `ws://`）。
+环境文件：`/etc/orca-tunnel/orca-tunnel-bridge.env`（`0600`；覆盖需加 `--force`）。单元名：`orca-tunnel-bridge`。可选：`--local-port`、`--prefix`。环境变量：`ORCA_TUNNEL_RELAY_HOST`、`ORCA_TUNNEL_SERVER_ID`、`ORCA_TUNNEL_TOKEN`、`ORCA_TUNNEL_LOCAL_PORT`、`ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK`（仅当为 `1` 时允许回环明文 `ws://`），以及可选 `ORCA_TUNNEL_TLS_ECDH_CURVE`（`auto` / `classic` / 显式曲线）。
 
 无头桥接使用中继下发的心跳间隔，限制在 1–60 秒，缺省为 20 秒。发出 ping 后一个心跳间隔内没有收到合法桥接帧，或持续无入站帧达到 2.5 倍心跳间隔与 15 秒中的较大值，桥接就会重连。
 
@@ -130,7 +130,49 @@ bash deploy/bridge/install-bridge.sh --dry-run
 | `ORCA_TUNNEL_CONNECT_TIMEOUT_MS`（TCP/TLS/WebSocket 握手） | 15000 | 100–120000 |
 | `ORCA_TUNNEL_AUTH_TIMEOUT_MS`（发出认证请求后） | 10000 | 100–120000 |
 
+| 可选 TLS 曲线变量 | 取值 | 行为 |
+| --- | --- | --- |
+| `ORCA_TUNNEL_TLS_ECDH_CURVE` | `auto`（默认）、`classic`、或白名单显式列表（如 `X25519:P-256`） | `auto` 使用 Node/OpenSSL 默认；**连续 2 次 TLS 握手超时**后自动降级到经典曲线 `X25519:P-256:P-384`（不降 TLS 版本、不关闭证书校验）。`classic` 立即固定上述曲线。非法值告警并回落 `auto`。 |
+
 未设置或超出范围时使用默认值。
+
+### 中继路径 MTU / PMTU 黑洞运维基线
+
+Node 24+ / OpenSSL 3.5 可能默认提供后量子 `X25519MLKEM768`，使 TLS 1.3 `ClientHello` 超过小路径 MTU；在 ICMP「需要分片」被过滤时（PMTU 黑洞）握手会卡死。应用层改用经典曲线可缩小握手包，但**不能替代**内核层对后续大数据帧的 MSS 保护。
+
+推荐在公网 `:443` 路径上互补部署（优先使用幂等脚本 `deploy/vps/mss-clamp.example.sh`）：
+
+```sh
+# 启用 TCP MTU probing（sysctl；持久化写入 /etc/sysctl.d/）
+sysctl -w net.ipv4.tcp_mtu_probing=1
+
+# nftables（inet 同时覆盖 IPv4/IPv6；单次原子 nft -f，失败则保留旧规则；无 destroy 以兼容旧 nft）
+nft -f - <<'EOF'
+add table inet orca_mss_clamp
+flush table inet orca_mss_clamp
+table inet orca_mss_clamp {
+  chain input {
+    type filter hook input priority mangle; policy accept;
+    tcp dport 443 tcp flags syn / syn,rst tcp option maxseg size set 1360
+  }
+  chain output {
+    type filter hook output priority mangle; policy accept;
+    tcp sport 443 tcp flags syn / syn,rst tcp option maxseg size set 1360
+  }
+}
+EOF
+
+# iptables / ip6tables 回退（-t mangle、仅 SYN、用 -C 判重保证幂等）
+iptables -t mangle -C INPUT -p tcp --dport 443 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360 2>/dev/null || \
+  iptables -t mangle -A INPUT -p tcp --dport 443 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360
+iptables -t mangle -C OUTPUT -p tcp --sport 443 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360 2>/dev/null || \
+  iptables -t mangle -A OUTPUT -p tcp --sport 443 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360
+# ip6tables：使用 MSS-20（下限 536）；若本机无 ip6tables 应明确告警而非谎报双栈成功
+```
+
+桌面插件宿主使用 `globalThis.WebSocket`，无法设置 `ecdhCurve`；面板 Diagnose 仅在**同一中继主机**上检测到连续 **open 前** 连接超时时展示 MSS / PMTU 排查提示。
+
+若使用已锁定的 macOS `v0.3.0 → v0.3.1` 升级脚本，**不要**在 `.env` 中新增 `ORCA_TUNNEL_TLS_ECDH_CURVE`（该脚本静态 `.env` 白名单为 9 个键，不包含该变量）。较新版本默认 `auto`，零配置即可生效。
 
 ## 多机总览 API（`GET /api/servers`）
 

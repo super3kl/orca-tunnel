@@ -27,6 +27,12 @@ Requires ORCA_TUNNEL_TOKEN via --token or environment for fresh install.
 runs npm ci --omit=dev --ignore-scripts, switches atomically, restarts the
 unit, checks /health (ok+version), and rolls back on failure.
 --ref defaults to the newest v* tag after fetch, else main.
+
+Path-MTU note (ops, not applied by this script): on small-MTU / PMTU-blackhole
+networks, clamp TCP MSS on :443 (e.g. 1360) and set net.ipv4.tcp_mtu_probing=1.
+See deploy/vps/mss-clamp.example.sh and README "Relay path MTU". Classic TLS
+curves on the headless bridge shrink ClientHello only; MSS clamp still protects
+later large frames.
 EOF
 }
 
