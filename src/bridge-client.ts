@@ -513,6 +513,10 @@ export class BridgeClient {
   private disposed = false
   private intentionalStop = false
   private reconnectAttempt = 0
+  /** Consecutive WebSocket dials that timed out before `open` (PMTU signature). */
+  private consecutivePreOpenTimeouts = 0
+  /** Relay host the pre-open timeout streak is bound to (cleared on host/config change). */
+  private pmtuStreakHost: string | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private authTimer: ReturnType<typeof setTimeout> | null = null
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
@@ -523,6 +527,8 @@ export class BridgeClient {
   private pendingOpenSettle: (() => void) | null = null
   /** OPEN-local close-grace timers retained after session map delete (C2). */
   private pendingCloseGrace = new Set<CloseGraceRecord>()
+  /** True when the in-flight dial's deadline fired before WebSocket `open`. */
+  private pendingPreOpenTimeout = false
 
   constructor(options: BridgeClientOptions) {
     this.config = options.config
@@ -560,13 +566,48 @@ export class BridgeClient {
   }
 
   updateConfig(config: RelayConfig): void {
+    const prevHost = this.config.relayHost
+    const hostChanged = config.relayHost !== prevHost
     this.config = config
+    // Host/config changes must not carry PMTU streak or tip across targets.
+    this.resetPmtuTimeoutStreak(true)
+
+    if (
+      hostChanged &&
+      !this.disposed &&
+      !this.intentionalStop &&
+      (this.status === 'starting' || this.status === 'reconnecting' || this.status === 'connected')
+    ) {
+      // Mid-handshake / live switch: bump generation, drop the old socket, redial immediately.
+      const gen = ++this.opGen
+      this.clearReconnectTimer()
+      this.teardownBridge('host-switch')
+      this.connectedAt = null
+      this.latencyMs = null
+      this.reconnectAttempt = 0
+      this.setStatus('starting', null)
+      void this.openBridge(gen)
+      return
+    }
+
     this.emit()
   }
 
   setToken(token: string): void {
     this.token = token
     this.emit()
+  }
+
+  private resetPmtuTimeoutStreak(clearHint = false): void {
+    this.consecutivePreOpenTimeouts = 0
+    this.pendingPreOpenTimeout = false
+    this.pmtuStreakHost = null
+    if (clearHint && this.lastErrorCode === 'bridge.hintPmtuBlackhole') {
+      this.lastError = null
+      this.lastErrorCode = null
+      this.lastErrorParams = null
+      this.lastErrorDetail = null
+    }
   }
 
   clearLogs(): void {
@@ -589,6 +630,7 @@ export class BridgeClient {
     this.intentionalStop = true
     this.opGen++
     this.clearReconnectTimer()
+    this.resetPmtuTimeoutStreak(true)
     this.teardownBridge('disconnect')
     this.connectedAt = null
     this.latencyMs = null
@@ -612,11 +654,16 @@ export class BridgeClient {
     this.intentionalStop = true
     this.opGen++
     this.clearReconnectTimer()
+    this.resetPmtuTimeoutStreak(true)
     this.teardownBridge('dispose')
     // C2: sessions already removed may still hold close-grace timers — clear/force-abort all.
     this.clearAllPendingCloseGrace(true)
     this.connectedAt = null
     this.latencyMs = null
+    this.lastError = null
+    this.lastErrorCode = null
+    this.lastErrorParams = null
+    this.lastErrorDetail = null
     this.status = 'stopped'
   }
 
@@ -679,6 +726,11 @@ export class BridgeClient {
 
     await new Promise<void>((resolve) => {
       let settled = false
+      let opened = false
+      // Bind this dial to the target host + generation so stale timeouts cannot cross hosts.
+      const dialHost = this.config.relayHost
+      const dialGen = gen
+      this.pendingPreOpenTimeout = false
       const finish = () => {
         if (settled) return
         settled = true
@@ -687,16 +739,32 @@ export class BridgeClient {
       }
       this.pendingOpenSettle = finish
 
+      const isStaleDial = () =>
+        dialGen !== this.opGen || dialHost !== this.config.relayHost
+
       this.authTimer = setTimeout(() => {
-        if (gen !== this.opGen) return finish()
-        this.log('warn', 'Bridge auth timed out')
-        closeQuiet(ws, CLOSE.AUTH_TIMEOUT, 'auth timeout')
+        if (isStaleDial()) {
+          // Host/config switched — release this dial's socket if teardown missed it.
+          closeQuiet(ws)
+          return finish()
+        }
+        if (!opened) {
+          // Deadline before WebSocket open — PMTU / dial blackhole signature.
+          this.pendingPreOpenTimeout = true
+          this.log('warn', 'Bridge connect timed out')
+          closeQuiet(ws, CLOSE.AUTH_TIMEOUT, 'connect timeout')
+        } else {
+          this.log('warn', 'Bridge auth timed out')
+          closeQuiet(ws, CLOSE.AUTH_TIMEOUT, 'auth timeout')
+        }
         // Stay in starting until onclose decides; do not flash error on initial connect.
         finish()
       }, this.authTimeoutMs)
 
       ws.onopen = () => {
-        if (gen !== this.opGen || this.bridge !== ws) return
+        if (isStaleDial() || this.bridge !== ws) return
+        opened = true
+        this.pendingPreOpenTimeout = false
         try {
           const platform =
             process.platform === 'darwin' ||
@@ -725,7 +793,7 @@ export class BridgeClient {
       }
 
       ws.onmessage = (ev) => {
-        if (gen !== this.opGen || this.bridge !== ws) return
+        if (isStaleDial() || this.bridge !== ws) return
         void this.onBridgeMessage(ws, gen, ev.data).then((authed) => {
           if (authed) finish()
         })
@@ -741,9 +809,15 @@ export class BridgeClient {
           clearTimeout(this.authTimer)
           this.authTimer = null
         }
-        if (gen !== this.opGen) return finish()
+        const preOpenTimeout = this.pendingPreOpenTimeout && !opened
+        this.pendingPreOpenTimeout = false
+        if (isStaleDial()) {
+          // Superseded by host-switch redial — do not reconnect or count PMTU.
+          if (this.bridge === ws) this.bridge = null
+          return finish()
+        }
         if (this.bridge === ws) this.bridge = null
-        this.handleBridgeClose(gen, ev.code, ev.reason)
+        this.handleBridgeClose(gen, ev.code, ev.reason, preOpenTimeout, dialHost)
         finish()
       }
     })
@@ -833,6 +907,7 @@ export class BridgeClient {
       }
       if (gen !== this.opGen) return false
       this.reconnectAttempt = 0
+      this.resetPmtuTimeoutStreak(false)
       this.connectedAt = this.now()
       this.lastError = null
       this.setStatus('connected', null)
@@ -1296,7 +1371,13 @@ export class BridgeClient {
     this.scheduleReconnect(gen, reason, errorCode)
   }
 
-  private handleBridgeClose(gen: number, code: number, reason: string): void {
+  private handleBridgeClose(
+    gen: number,
+    code: number,
+    reason: string,
+    preOpenTimeout = false,
+    dialHost: string | null = null
+  ): void {
     this.stopHeartbeat()
     // Bridge is gone — force-abort locals (no close-grace orphan timers).
     this.closeAllSessions(true)
@@ -1307,6 +1388,8 @@ export class BridgeClient {
       if (!this.disposed && this.intentionalStop) this.setStatus('stopped', null)
       return
     }
+    // Stale dial after host/config switch — do not count toward PMTU streak.
+    if (dialHost != null && dialHost !== this.config.relayHost) return
 
     // Terminal auth failures — stop reconnecting
     if (code === CLOSE.UNAUTHORIZED || code === CLOSE.SUPERSEDED) {
@@ -1314,6 +1397,7 @@ export class BridgeClient {
       const msg = isUnauthorized
         ? 'Unauthorized (4001)'
         : 'Superseded by another bridge (4009)'
+      this.resetPmtuTimeoutStreak(false)
       this.setStatus(
         'error',
         msg,
@@ -1328,7 +1412,9 @@ export class BridgeClient {
       reason || `bridge closed (${code})`,
       'bridge.errClosed',
       { code },
-      reason || null
+      reason || null,
+      preOpenTimeout,
+      dialHost
     )
   }
 
@@ -1337,16 +1423,41 @@ export class BridgeClient {
     reason: string,
     errorCode: MessageKey,
     errorParams: ErrorParams | null = null,
-    errorDetail: string | null = null
+    errorDetail: string | null = null,
+    preOpenTimeout = false,
+    dialHost: string | null = null
   ): void {
     if (this.disposed || this.intentionalStop || gen !== this.opGen) return
-    this.setStatus('reconnecting', reason, errorCode, errorParams, errorDetail)
+    if (dialHost != null && dialHost !== this.config.relayHost) return
     this.clearReconnectTimer()
     const attempt = this.reconnectAttempt++
+    const host = this.config.relayHost
+    if (preOpenTimeout) {
+      if (this.pmtuStreakHost != null && this.pmtuStreakHost !== host) {
+        this.consecutivePreOpenTimeouts = 0
+      }
+      this.pmtuStreakHost = host
+      this.consecutivePreOpenTimeouts++
+    } else {
+      this.consecutivePreOpenTimeouts = 0
+      this.pmtuStreakHost = null
+    }
+    // Only consecutive pre-open dial timeouts on the *same* host surface PMTU guidance.
+    // Desktop globalThis.WebSocket cannot set ecdhCurve; diagnosis is advisory only.
+    const showPmtu = this.consecutivePreOpenTimeouts >= 2
+    const code: MessageKey = showPmtu ? 'bridge.hintPmtuBlackhole' : errorCode
+    const detail = showPmtu ? errorDetail ?? reason : errorDetail
+    this.setStatus('reconnecting', reason, code, errorParams, detail)
     const exp = Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** Math.min(attempt, 8))
     const jitter = Math.floor(Math.random() * Math.max(100, exp * 0.2))
     const delay = Math.min(this.backoffMaxMs, exp + jitter)
     this.log('info', `Reconnecting in ${delay}ms (${reason})`)
+    if (showPmtu) {
+      this.log(
+        'warn',
+        'Repeated pre-open connect timeouts — check relay MSS clamp / PMTU; desktop WebSocket cannot pin TLS curves'
+      )
+    }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       if (this.disposed || this.intentionalStop || gen !== this.opGen) return
@@ -1411,13 +1522,11 @@ export class BridgeClient {
       this.lastErrorCode = errorCode
       this.lastErrorParams = errorParams
       this.lastErrorDetail = errorDetail ? this.redact(errorDetail) : null
-    } else if (status === 'connected' || status === 'stopped' || status === 'starting') {
-      if (status === 'connected') {
-        this.lastError = null
-        this.lastErrorCode = null
-        this.lastErrorParams = null
-        this.lastErrorDetail = null
-      }
+    } else if (status === 'connected' || status === 'stopped') {
+      this.lastError = null
+      this.lastErrorCode = null
+      this.lastErrorParams = null
+      this.lastErrorDetail = null
     }
     this.emit()
   }

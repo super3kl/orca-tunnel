@@ -533,6 +533,269 @@ for (const [timeout, code, en, zh] of [
   })
 }
 
+test('PMTU hint surfaces only after consecutive pre-open connect timeouts', async () => {
+  let opens = 0
+  const client = new BridgeClient({
+    config: {
+      relayHost: 'relay.example.com',
+      serverId: SERVER_ID,
+      localOrcaPort: 6768,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      locale: 'en'
+    },
+    token: TOKEN,
+    authTimeoutMs: 40,
+    backoffBaseMs: 20,
+    backoffMaxMs: 40,
+    webSocketFactory: () => {
+      const ws = {
+        readyState: 0,
+        binaryType: '',
+        onopen: null as WebSocketLike['onopen'],
+        onmessage: null as WebSocketLike['onmessage'],
+        onerror: null as WebSocketLike['onerror'],
+        onclose: null as WebSocketLike['onclose'],
+        send() {},
+        close(code?: number, reason?: string) {
+          queueMicrotask(() => {
+            ws.readyState = 3
+            ws.onclose?.({ code: code ?? 1006, reason: reason ?? '' })
+          })
+        }
+      }
+      opens++
+      // Never open — auth/connect deadline fires as pre-open timeout.
+      return ws as WebSocketLike
+    }
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'reconnecting', 2000, 'first reconnect')
+    assert.equal(client.getState().lastErrorCode, 'bridge.errClosed')
+    await waitFor(
+      () => client.getState().lastErrorCode === 'bridge.hintPmtuBlackhole',
+      3000,
+      'PMTU hint after consecutive pre-open timeouts'
+    )
+    const en = localizeBridgeState(client.getState(), 'en')
+    assert.match(en.lastError ?? '', /PMTU|MSS|ML-KEM|ORCA_TUNNEL_TLS_ECDH_CURVE/)
+    assert.match(en.lastError ?? '', /connect timeout/)
+    const zh = localizeBridgeState(client.getState(), 'zh-CN')
+    assert.match(zh.lastError ?? '', /PMTU|MSS|ML-KEM|ORCA_TUNNEL_TLS_ECDH_CURVE/)
+    assert.ok(opens >= 2)
+
+    await client.disconnect()
+    assert.equal(client.getState().lastErrorCode, null)
+    assert.equal(client.getState().lastError, null)
+  } finally {
+    await client.dispose()
+  }
+})
+
+test('relayHost switch resets PMTU streak and clears prior tip', async () => {
+  let opens = 0
+  const client = new BridgeClient({
+    config: {
+      relayHost: 'old.example.com',
+      serverId: SERVER_ID,
+      localOrcaPort: 6768,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      locale: 'en'
+    },
+    token: TOKEN,
+    authTimeoutMs: 40,
+    backoffBaseMs: 15,
+    backoffMaxMs: 25,
+    webSocketFactory: () => {
+      opens++
+      const ws = {
+        readyState: 0,
+        binaryType: '',
+        onopen: null as WebSocketLike['onopen'],
+        onmessage: null as WebSocketLike['onmessage'],
+        onerror: null as WebSocketLike['onerror'],
+        onclose: null as WebSocketLike['onclose'],
+        send() {},
+        close(code?: number, reason?: string) {
+          queueMicrotask(() => {
+            ws.readyState = 3
+            ws.onclose?.({ code: code ?? 1006, reason: reason ?? '' })
+          })
+        }
+      }
+      return ws as WebSocketLike
+    }
+  })
+
+  try {
+    await client.connect()
+    await waitFor(
+      () => client.getState().lastErrorCode === 'bridge.hintPmtuBlackhole',
+      4000,
+      'PMTU tip on old host'
+    )
+
+    client.updateConfig({
+      relayHost: 'new.example.com',
+      serverId: SERVER_ID,
+      localOrcaPort: 6768,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      locale: 'en'
+    })
+    assert.equal(client.getState().lastErrorCode, null)
+    // updateConfig auto-redials the new host — one timeout there must not combine streaks.
+    await waitFor(() => client.getState().status === 'reconnecting', 2000, 'new host timeout')
+    assert.notEqual(client.getState().lastErrorCode, 'bridge.hintPmtuBlackhole')
+    assert.equal(client.getState().lastErrorCode, 'bridge.errClosed')
+    assert.ok(opens >= 3)
+  } finally {
+    await client.dispose()
+  }
+})
+
+test('relayHost switch mid-handshake closes old socket and autodials new host', async () => {
+  const oldSockets: Array<{ readyState: number; closeCount: number }> = []
+  const newSockets: Array<{ readyState: number }> = []
+  const client = new BridgeClient({
+    config: {
+      relayHost: 'old.example.com',
+      serverId: SERVER_ID,
+      localOrcaPort: 6768,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      locale: 'en'
+    },
+    token: TOKEN,
+    authTimeoutMs: 5_000,
+    backoffBaseMs: 20,
+    backoffMaxMs: 40,
+    webSocketFactory: (url) => {
+      const toOld = String(url).includes('old.example.com')
+      const meta = { readyState: 0, closeCount: 0 }
+      const ws = {
+        get readyState() {
+          return meta.readyState
+        },
+        binaryType: '',
+        onopen: null as WebSocketLike['onopen'],
+        onmessage: null as WebSocketLike['onmessage'],
+        onerror: null as WebSocketLike['onerror'],
+        onclose: null as WebSocketLike['onclose'],
+        send(data: string | ArrayBuffer | Uint8Array) {
+          if (typeof data === 'string' && data.includes('"type":"auth"')) {
+            queueMicrotask(() => {
+              ws.onmessage?.({ data: JSON.stringify({ type: 'auth_ok', v: 1 }) })
+            })
+          }
+        },
+        close(_code?: number, _reason?: string) {
+          meta.closeCount++
+          meta.readyState = 3
+          const onclose = ws.onclose
+          // teardownBridge nulls onclose before close; still mark closed for assertions.
+          queueMicrotask(() => onclose?.({ code: 1000, reason: 'closing' }))
+        }
+      }
+      if (toOld) {
+        oldSockets.push(meta)
+        // Hang: never open on the old host.
+      } else {
+        newSockets.push(meta)
+        queueMicrotask(() => {
+          meta.readyState = 1
+          ws.onopen?.({})
+        })
+      }
+      return ws as unknown as WebSocketLike
+    }
+  })
+
+  try {
+    const connectPromise = client.connect()
+    await waitFor(() => oldSockets.length === 1, 2000, 'old host dial started')
+    assert.equal(client.getState().status, 'starting')
+
+    client.updateConfig({
+      relayHost: 'new.example.com',
+      serverId: SERVER_ID,
+      localOrcaPort: 6768,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      locale: 'en'
+    })
+
+    await waitFor(() => oldSockets.every((s) => s.closeCount >= 1), 2000, 'old socket closed')
+    await waitFor(() => newSockets.length >= 1, 2000, 'new host autodial')
+    await waitFor(() => client.getState().status === 'connected', 2000, 'connected on new host')
+    await connectPromise
+    assert.equal(client.getState().lastErrorCode, null)
+    assert.notEqual(client.getState().lastErrorCode, 'bridge.hintPmtuBlackhole')
+    assert.ok(oldSockets.every((s) => s.readyState === 3))
+  } finally {
+    await client.dispose()
+  }
+})
+
+test('repeated 1006 / HTTP-like closes before open do not trigger PMTU hint', async () => {
+  const client = new BridgeClient({
+    config: {
+      relayHost: 'relay.example.com',
+      serverId: SERVER_ID,
+      localOrcaPort: 6768,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 60_000,
+      locale: 'en'
+    },
+    token: TOKEN,
+    authTimeoutMs: 5_000,
+    backoffBaseMs: 15,
+    backoffMaxMs: 30,
+    webSocketFactory: () => {
+      const ws = {
+        readyState: 0,
+        binaryType: '',
+        onopen: null as WebSocketLike['onopen'],
+        onmessage: null as WebSocketLike['onmessage'],
+        onerror: null as WebSocketLike['onerror'],
+        onclose: null as WebSocketLike['onclose'],
+        send() {},
+        close(code?: number, reason?: string) {
+          queueMicrotask(() => {
+            ws.readyState = 3
+            ws.onclose?.({ code: code ?? 1006, reason: reason ?? '' })
+          })
+        }
+      }
+      // Immediate abnormal close mimics HTTP 401 upgrade rejection — not a dial timeout.
+      queueMicrotask(() => {
+        ws.readyState = 3
+        ws.onclose?.({ code: 1006, reason: '' })
+      })
+      return ws as WebSocketLike
+    }
+  })
+
+  try {
+    await client.connect()
+    await waitFor(() => client.getState().status === 'reconnecting', 2000, 'reconnect after 1006')
+    await new Promise((r) => setTimeout(r, 120))
+    assert.notEqual(client.getState().lastErrorCode, 'bridge.hintPmtuBlackhole')
+    assert.equal(client.getState().lastErrorCode, 'bridge.errClosed')
+  } finally {
+    await client.dispose()
+  }
+})
+
 test('E2E: relay ↔ BridgeClient ↔ local Orca ↔ remote client (text/binary/close)', async () => {
   const local = await startLocalOrcaMock()
   const relay = createRelayServer({

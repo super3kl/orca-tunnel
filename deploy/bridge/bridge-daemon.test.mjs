@@ -14,7 +14,9 @@ import { WebSocketServer } from '../../server/node_modules/ws/wrapper.mjs'
 import { createRelayServer } from '../../server/relay-server.mjs'
 import { decodeEnvelope, encodeEnvelope, makePingHeader, makePongHeader, WIRE_VERSION } from '../../src/wire.mjs'
 import {
+  CLASSIC_TLS_ECDH_CURVE,
   loadBridgeConfig,
+  resolveTlsEcdhCurve,
   rewriteUpgradeHost,
   runBridgeDaemon,
   toUint8Array,
@@ -762,9 +764,13 @@ function makeTlsFixtures() {
 function createTlsBridgePeer(fixtures) {
   /** @type {{ host: string | null, servername: string | boolean | null, sawToken: boolean }} */
   const seen = { host: null, servername: null, sawToken: false }
+  /** @type {Set<import('node:tls').TLSSocket>} */
+  const sockets = new Set()
   const server = tls.createServer(
     { key: fixtures.key, cert: fixtures.cert, rejectUnauthorized: true },
     (sock) => {
+      sockets.add(sock)
+      sock.on('close', () => sockets.delete(sock))
       seen.servername = sock.servername ?? null
       let buf = Buffer.alloc(0)
       let upgraded = false
@@ -815,7 +821,25 @@ function createTlsBridgePeer(fixtures) {
       return server.address().port
     },
     async close() {
-      await new Promise((r) => server.close(r))
+      for (const sock of sockets) {
+        try {
+          sock.destroy()
+        } catch {
+          /* ignore */
+        }
+      }
+      sockets.clear()
+      await new Promise((r) => {
+        let settled = false
+        const done = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          r(undefined)
+        }
+        const timer = setTimeout(done, 500)
+        server.close(done)
+      })
     }
   }
 }
@@ -940,6 +964,460 @@ test('auth_err then abort disposes bridge dial with zero leftover peers', async 
   await new Promise((r) => setTimeout(r, 450))
   assert.equal(peers.size, 0)
   await new Promise((r) => server.close(r))
+})
+
+test('resolveTlsEcdhCurve accepts auto/classic/explicit and rejects invalid input', () => {
+  assert.deepEqual(resolveTlsEcdhCurve(undefined), { mode: 'auto', ecdhCurve: null, warn: null })
+  assert.deepEqual(resolveTlsEcdhCurve(''), { mode: 'auto', ecdhCurve: null, warn: null })
+  assert.deepEqual(resolveTlsEcdhCurve('auto'), { mode: 'auto', ecdhCurve: null, warn: null })
+  assert.deepEqual(resolveTlsEcdhCurve('classic'), {
+    mode: 'classic',
+    ecdhCurve: CLASSIC_TLS_ECDH_CURVE,
+    warn: null
+  })
+  assert.deepEqual(resolveTlsEcdhCurve('X25519:P-256'), {
+    mode: 'explicit',
+    ecdhCurve: 'X25519:P-256',
+    warn: null
+  })
+  const bad = resolveTlsEcdhCurve('X25519;rm -rf /')
+  assert.equal(bad.mode, 'auto')
+  assert.equal(bad.ecdhCurve, null)
+  assert.match(bad.warn, /invalid ORCA_TUNNEL_TLS_ECDH_CURVE/)
+  assert.equal(resolveTlsEcdhCurve('   ').mode, 'auto')
+  assert.equal(resolveTlsEcdhCurve('a'.repeat(200)).mode, 'auto')
+  const unknown = resolveTlsEcdhCurve('invalidCurve')
+  assert.equal(unknown.mode, 'auto')
+  assert.equal(unknown.ecdhCurve, null)
+  assert.match(unknown.warn, /OpenSSL rejected/)
+})
+
+test('loadBridgeConfig exposes ORCA_TUNNEL_TLS_ECDH_CURVE and warns on invalid values', () => {
+  const classic = bridgeConfig(443, { ORCA_TUNNEL_TLS_ECDH_CURVE: 'classic' })
+  assert.equal(classic.tlsEcdhCurveMode, 'classic')
+  assert.equal(classic.tlsEcdhCurve, CLASSIC_TLS_ECDH_CURVE)
+  assert.equal(classic.tlsEcdhCurveWarn, null)
+
+  const auto = bridgeConfig(443)
+  assert.equal(auto.tlsEcdhCurveMode, 'auto')
+  assert.equal(auto.tlsEcdhCurve, null)
+
+  const invalid = bridgeConfig(443, { ORCA_TUNNEL_TLS_ECDH_CURVE: 'bad curve!' })
+  assert.equal(invalid.tlsEcdhCurveMode, 'auto')
+  assert.match(invalid.tlsEcdhCurveWarn, /invalid ORCA_TUNNEL_TLS_ECDH_CURVE/)
+})
+
+/** Capture raw TLS ClientHello byte length from a local TCP peer. */
+function captureClientHelloBytes(ecdhCurve) {
+  return new Promise((resolve, reject) => {
+    /** @type {net.Socket | null} */
+    let client = null
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let timer = null
+    const done = (err, bytes) => {
+      if (timer) clearTimeout(timer)
+      timer = null
+      try {
+        client?.destroy()
+      } catch {
+        /* ignore */
+      }
+      try {
+        server.close()
+      } catch {
+        /* ignore */
+      }
+      if (err) reject(err)
+      else resolve(bytes)
+    }
+    const server = net.createServer((sock) => {
+      let buf = Buffer.alloc(0)
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk])
+        if (buf.length < 5) return
+        const recLen = buf.readUInt16BE(3)
+        if (buf.length >= 5 + recLen) {
+          sock.destroy()
+          done(null, 5 + recLen)
+        }
+      })
+      sock.on('error', () => {})
+    })
+    server.once('error', (err) => done(err))
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port
+      client = tls.connect({
+        host: '127.0.0.1',
+        port,
+        servername: 'localhost',
+        rejectUnauthorized: false,
+        ...(ecdhCurve ? { ecdhCurve } : {})
+      })
+      client.on('error', () => {})
+      timer = setTimeout(() => done(new Error('ClientHello capture timeout')), 3000)
+    })
+  })
+}
+
+test('classic ecdhCurve shrinks ClientHello below 1000B and still negotiates TLSv1.3', async () => {
+  const defaultBytes = await captureClientHelloBytes(undefined)
+  const classicBytes = await captureClientHelloBytes(CLASSIC_TLS_ECDH_CURVE)
+  assert.ok(classicBytes < 1000, `classic ClientHello expected <1000, got ${classicBytes}`)
+  // Only assert default >> classic when this OpenSSL build ships a large (e.g. ML-KEM) hello.
+  if (defaultBytes > 1400) {
+    assert.ok(classicBytes < defaultBytes)
+  }
+
+  const fixtures = makeTlsFixtures()
+  const server = tls.createServer({ key: fixtures.key, cert: fixtures.cert }, (sock) => {
+    sock.end()
+  })
+  try {
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const port = server.address().port
+    const clientProtocol = await new Promise((resolve, reject) => {
+      const c = tls.connect({
+        host: '127.0.0.1',
+        port,
+        servername: 'localhost',
+        rejectUnauthorized: false,
+        ecdhCurve: CLASSIC_TLS_ECDH_CURVE
+      })
+      c.once('secureConnect', () => {
+        const proto = c.getProtocol()
+        c.end()
+        resolve(proto)
+      })
+      c.once('error', reject)
+    })
+    assert.equal(clientProtocol, 'TLSv1.3')
+  } finally {
+    await new Promise((r) => server.close(r))
+    rmSync(fixtures.dir, { recursive: true, force: true })
+  }
+})
+
+/**
+ * TCP proxy that blackholes TLS ClientHello payloads larger than maxHelloBytes
+ * (simulates a PMTU blackhole) and forwards smaller hellos to a TLS relay peer.
+ */
+function createPmtuBlackholeProxy(t, upstreamPort, maxHelloBytes = 1400) {
+  const seen = { large: 0, small: 0, forwarded: 0 }
+  const server = net.createServer((client) => {
+    let buf = Buffer.alloc(0)
+    let decided = false
+    let upstream = null
+    client.on('error', () => {})
+    client.on('data', (chunk) => {
+      if (decided) {
+        if (upstream && !upstream.destroyed) upstream.write(chunk)
+        return
+      }
+      buf = Buffer.concat([buf, chunk])
+      if (buf.length < 5) return
+      const recLen = buf.readUInt16BE(3)
+      if (buf.length < 5 + recLen) return
+      decided = true
+      const helloLen = 5 + recLen
+      if (helloLen > maxHelloBytes) {
+        seen.large++
+        // Silent blackhole: keep TCP open, drop ClientHello (no forward).
+        client.resume()
+        return
+      }
+      seen.small++
+      upstream = net.connect(upstreamPort, '127.0.0.1')
+      upstream.on('error', () => killQuiet(client))
+      client.on('error', () => killQuiet(upstream))
+      upstream.on('data', (b) => {
+        if (!client.destroyed) client.write(b)
+      })
+      client.on('close', () => killQuiet(upstream))
+      upstream.on('close', () => killQuiet(client))
+      upstream.write(buf)
+      seen.forwarded++
+    })
+  })
+  t.after(() => new Promise((r) => server.close(r)))
+  return {
+    seen,
+    async listen() {
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      return server.address().port
+    }
+  }
+}
+
+function killQuiet(s) {
+  try {
+    s?.destroy?.()
+  } catch {
+    /* ignore */
+  }
+}
+
+test('auto mode downgrades after 2 TLS handshake timeouts through a PMTU blackhole proxy', async (t) => {
+  const logs = captureLogs(t)
+  const defaultLen = await captureClientHelloBytes(undefined)
+  const classicLen = await captureClientHelloBytes(CLASSIC_TLS_ECDH_CURVE)
+  if (!(defaultLen > classicLen + 64)) {
+    t.skip(`default ClientHello (${defaultLen}) not enough larger than classic (${classicLen}) to simulate PMTU`)
+    return
+  }
+  const cutoff = Math.floor((defaultLen + classicLen) / 2)
+
+  const fixtures = makeTlsFixtures()
+  const peer = createTlsBridgePeer(fixtures)
+  const tlsPort = await peer.listen()
+  const proxy = createPmtuBlackholeProxy(t, tlsPort, cutoff)
+  const proxyPort = await proxy.listen()
+
+  const cfg = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `127.0.0.1:${proxyPort}`,
+    ORCA_TUNNEL_SERVER_ID: 'pmtu-auto',
+    ORCA_TUNNEL_TOKEN: TOKEN,
+    ORCA_TUNNEL_TLS_ECDH_CURVE: 'auto',
+    ORCA_TUNNEL_CONNECT_TIMEOUT_MS: '400'
+  })
+  assert.equal(cfg.tlsEcdhCurveMode, 'auto')
+  const ac = new AbortController()
+  const p = runBridgeDaemon(cfg, {
+    WebSocketImpl: globalThis.WebSocket,
+    signal: ac.signal,
+    tlsCa: fixtures.ca,
+    connectTimeoutMs: 400,
+    backoffBaseMs: 50,
+    backoffMaxMs: 80,
+    random: () => 0
+  })
+
+  try {
+    await waitFor(
+      () => logs.some((e) => e.includes('switching to classic curves')),
+      'expected auto-downgrade after consecutive TLS timeouts'
+    )
+    await waitFor(() => peer.seen.sawToken, 'expected auth after classic curve ClientHello')
+    await waitFor(
+      () =>
+        logs.some(
+          (e) => e === `[orca-tunnel-bridge] info: authenticated as pmtu-auto`
+        ),
+      'expected exact authenticated-as log line'
+    )
+    assert.ok(
+      logs.some((e) => e.includes('tls ecdh curve:') && e.includes('classic')),
+      'expected separate tls ecdh curve info line'
+    )
+    assert.ok(proxy.seen.large >= 2, `expected >=2 blackholed large hellos, got ${proxy.seen.large}`)
+    assert.ok(proxy.seen.small >= 1, 'expected at least one small (classic) ClientHello')
+    assert.ok(logs.some((e) => e.includes('TLS handshake timeout')))
+    assert.ok(logs.some((e) => e.endsWith('connect timeout')))
+  } finally {
+    ac.abort()
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer
+    try {
+      await Promise.race([
+        p,
+        new Promise((r) => {
+          timer = setTimeout(r, 2000)
+        })
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+    await peer.close()
+    rmSync(fixtures.dir, { recursive: true, force: true })
+  }
+})
+
+test('TLS timeout then non-TLS failure does not auto-downgrade', async (t) => {
+  const logs = captureLogs(t)
+  // Attempt order: TLS stall → immediate destroy (non-TLS end, clears streak) → TLS stall.
+  let accepts = 0
+  const peer = await listenPeer(t, net.createServer((socket) => {
+    accepts++
+    if (accepts === 2) {
+      socket.destroy()
+      return
+    }
+    socket.resume()
+  }))
+  const cfg = bridgeConfig(peer.port, {
+    ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: '0',
+    ORCA_TUNNEL_TLS_ECDH_CURVE: 'auto'
+  })
+  const stop = launchDaemon(t, cfg, {
+    connectTimeoutMs: 180,
+    backoffBaseMs: 40,
+    backoffMaxMs: 60,
+    random: () => 0
+  })
+
+  await waitFor(
+    () => logs.filter((e) => e.includes('TLS handshake timeout')).length >= 1,
+    'expected first TLS handshake timeout'
+  )
+  await waitFor(() => accepts >= 2, 'expected non-TLS second accept')
+  await waitFor(
+    () => logs.filter((e) => e.includes('TLS handshake timeout')).length >= 2,
+    'expected another TLS timeout after streak reset'
+  )
+  assert.ok(logs.every((e) => !e.includes('switching to classic curves')))
+  await stop()
+})
+
+test('invalidCurve env preflight warns and falls back to auto then authenticates', async (t) => {
+  const logs = captureLogs(t)
+  const fixtures = makeTlsFixtures()
+  t.after(() => rmSync(fixtures.dir, { recursive: true, force: true }))
+  const peer = createTlsBridgePeer(fixtures)
+  const port = await peer.listen()
+  t.after(() => peer.close())
+  const cfg = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `127.0.0.1:${port}`,
+    ORCA_TUNNEL_SERVER_ID: 'curve-fallback',
+    ORCA_TUNNEL_TOKEN: TOKEN,
+    ORCA_TUNNEL_TLS_ECDH_CURVE: 'invalidCurve'
+  })
+  assert.equal(cfg.tlsEcdhCurveMode, 'auto')
+  assert.equal(cfg.tlsEcdhCurve, null)
+  assert.match(cfg.tlsEcdhCurveWarn, /OpenSSL rejected/)
+  const ac = new AbortController()
+  const p = runBridgeDaemon(cfg, {
+    WebSocketImpl: globalThis.WebSocket,
+    signal: ac.signal,
+    tlsCa: fixtures.ca,
+    backoffBaseMs: 10_000
+  })
+  try {
+    await waitFor(
+      () => logs.some((e) => e.includes('OpenSSL rejected') || e.includes(cfg.tlsEcdhCurveWarn)),
+      'expected OpenSSL preflight warn'
+    )
+    await waitFor(
+      () => logs.some((e) => e === '[orca-tunnel-bridge] info: authenticated as curve-fallback'),
+      'expected exact authenticated-as line after auto fallback'
+    )
+    assert.equal(peer.seen.sawToken, true)
+  } finally {
+    ac.abort()
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer
+    try {
+      await Promise.race([
+        p,
+        new Promise((r) => {
+          timer = setTimeout(r, 2000)
+        })
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+})
+
+test('TCP connect timeout does not trigger TLS curve auto-downgrade', async (t) => {
+  const logs = captureLogs(t)
+  // Simulate a TCP SYN blackhole: tls.connect returns a socket that never emits 'connect'.
+  const { EventEmitter } = await import('node:events')
+  t.mock.method(tls, 'connect', () => {
+    const sock = new EventEmitter()
+    sock.destroyed = false
+    sock.readableEnded = false
+    sock.writableEnded = false
+    sock.readyState = 'opening'
+    sock.setKeepAlive = () => sock
+    sock.write = () => true
+    sock.end = () => {
+      sock.destroyed = true
+    }
+    sock.destroy = () => {
+      sock.destroyed = true
+      sock.emit('close')
+    }
+    sock.resume = () => sock
+    sock.pause = () => sock
+    sock.isPaused = () => false
+    return sock
+  })
+
+  const cfg = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: '192.0.2.1:443',
+    ORCA_TUNNEL_SERVER_ID: 'tcp-phase',
+    ORCA_TUNNEL_TOKEN: TOKEN,
+    ORCA_TUNNEL_TLS_ECDH_CURVE: 'auto'
+  })
+  const ac = new AbortController()
+  const p = runBridgeDaemon(cfg, {
+    WebSocketImpl: globalThis.WebSocket,
+    signal: ac.signal,
+    connectTimeoutMs: 200,
+    backoffBaseMs: 10_000,
+    backoffMaxMs: 10_000,
+    random: () => 0
+  })
+
+  try {
+    await waitFor(() => logs.some((e) => e.endsWith('connect timeout')), 'missing connect timeout')
+    assert.ok(logs.some((e) => e.includes('TCP connect timeout')))
+    assert.ok(logs.every((e) => !e.includes('switching to classic curves')))
+    assert.ok(logs.every((e) => !e.includes('TLS handshake timeout')))
+  } finally {
+    ac.abort()
+    await p
+  }
+})
+
+test('staged timeout logs distinguish TLS vs WebSocket upgrade stalls', async (t) => {
+  // TLS stall (wss, peer accepts TCP but never handshakes)
+  {
+    const logs = captureLogs(t)
+    const peer = await listenPeer(t, net.createServer((socket) => {
+      socket.resume()
+    }))
+    const cfg = bridgeConfig(peer.port, { ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: '0' })
+    launchDaemon(t, cfg, { connectTimeoutMs: 200, authTimeoutMs: 100 })
+    await waitFor(() => logs.some((e) => e.endsWith('connect timeout')), 'tls stall connect timeout')
+    assert.ok(logs.some((e) => e.includes('TLS handshake timeout')))
+  }
+  // WS upgrade stall (ws plaintext, peer accepts TCP but never upgrades)
+  {
+    const logs = captureLogs(t)
+    const peer = await listenPeer(t, net.createServer((socket) => {
+      socket.resume()
+    }))
+    const cfg = bridgeConfig(peer.port, { ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK: '1' })
+    launchDaemon(t, cfg, { connectTimeoutMs: 200, authTimeoutMs: 100 })
+    await waitFor(() => logs.some((e) => e.endsWith('connect timeout')), 'ws stall connect timeout')
+    assert.ok(logs.some((e) => e.includes('WebSocket upgrade timeout')))
+    assert.ok(logs.every((e) => !e.includes('TLS handshake timeout')))
+  }
+})
+
+test('classic mode keeps rejectUnauthorized and never sends token to untrusted peer', async (t) => {
+  const fixtures = makeTlsFixtures()
+  t.after(() => rmSync(fixtures.dir, { recursive: true, force: true }))
+  const peer = createTlsBridgePeer(fixtures)
+  const port = await peer.listen()
+  t.after(() => peer.close())
+  const cfg = loadBridgeConfig({
+    ORCA_TUNNEL_RELAY_HOST: `127.0.0.1:${port}`,
+    ORCA_TUNNEL_SERVER_ID: 'tls-classic-bad',
+    ORCA_TUNNEL_TOKEN: TOKEN,
+    ORCA_TUNNEL_TLS_ECDH_CURVE: 'classic'
+  })
+  assert.equal(cfg.tlsEcdhCurve, CLASSIC_TLS_ECDH_CURVE)
+  const ac = new AbortController()
+  const p = runBridgeDaemon(cfg, {
+    WebSocketImpl: globalThis.WebSocket,
+    signal: ac.signal
+    // no tlsCa → untrusted
+  })
+  await delay(400)
+  assert.equal(peer.seen.sawToken, false)
+  ac.abort()
+  await p
 })
 
 test('IPv6 [::1] loopback ws auth succeeds after stripping brackets for net.connect', async () => {

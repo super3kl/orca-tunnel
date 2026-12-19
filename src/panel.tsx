@@ -810,9 +810,15 @@ function diagnoseTone(
 function DiagnoseCard({ locale }: { locale: Locale }) {
   const result = read(diagnoseResult)
   const busy = read(diagnoseLoading)
+  const showPmtuHint = read(lastErrorCode) === 'bridge.hintPmtuBlackhole'
   return (
     <Card title={t(locale, 'card.diagnose.title')} description={t(locale, 'card.diagnose.desc')}>
       <Stack gap="sm">
+        {showPmtuHint ? (
+          <Text size="xs" muted>
+            {t(locale, 'diagnose.pmtuHint')}
+          </Text>
+        ) : null}
         <Button
           size="sm"
           icon="activity"

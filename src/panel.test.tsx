@@ -280,6 +280,73 @@ test('P2-5: 200 zh-CN nodes render within the component budget and page changes 
   }
 })
 
+test('diagnose card shows PMTU hint only when lastErrorCode is bridge.hintPmtuBlackhole', async () => {
+  const quiet = mockHost({
+    requests: {
+      'orcaTunnel.getState': baseState({ hasToken: true }),
+      'orcaTunnel.getUpdates': github
+    }
+  })
+  const quietView = await mount(panel, { host: quiet, locale: 'en' })
+  try {
+    assert.equal(quietView.find({ text: /TCP MSS clamp/ }), null)
+  } finally {
+    await quietView.unmount()
+  }
+
+  let state = baseState({
+    hasToken: true,
+    status: 'reconnecting',
+    lastError: 'connect timeout',
+    lastErrorCode: 'bridge.hintPmtuBlackhole',
+    lastErrorDetail: 'connect timeout'
+  })
+  const host = mockHost({
+    requests: {
+      'orcaTunnel.getState': () => state,
+      'orcaTunnel.saveConfig': (input) => {
+        state = baseState({
+          ...state,
+          config: { ...state.config, ...input },
+          lastError: null,
+          lastErrorCode: null,
+          lastErrorDetail: null,
+          status: 'stopped'
+        })
+        return state
+      },
+      'orcaTunnel.getUpdates': github
+    }
+  })
+  const en = await mount(panel, { host, locale: 'en' })
+  try {
+    assert.ok(en.find({ text: /TCP MSS clamp/ }))
+    assert.ok(en.find({ text: /ORCA_TUNNEL_TLS_ECDH_CURVE/ }))
+    assert.ok(en.find({ text: /connect timeout/ }))
+    // Switching relay host clears the PMTU tip from diagnose.
+    await en.type({ label: 'Relay host' }, 'new.example.com', { replace: true })
+    await en.press({ text: 'Save settings' })
+    await en.settled()
+    assert.equal(en.find({ text: /TCP MSS clamp/ }), null)
+  } finally {
+    await en.unmount()
+  }
+  state = baseState({
+    hasToken: true,
+    status: 'reconnecting',
+    lastError: 'connect timeout',
+    lastErrorCode: 'bridge.hintPmtuBlackhole',
+    lastErrorDetail: 'connect timeout'
+  })
+  const zh = await mount(panel, { host, locale: 'zh-CN' })
+  try {
+    assert.ok(zh.find({ text: /TCP MSS/ }))
+    assert.ok(zh.find({ text: /ORCA_TUNNEL_TLS_ECDH_CURVE/ }))
+  } finally {
+    await zh.unmount()
+  }
+})
+
 test('shows status after getState; draft isolation on live pushes', async () => {
   let state = baseState()
   const host = mockHost({
