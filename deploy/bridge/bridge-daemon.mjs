@@ -32,6 +32,15 @@ const LOCAL_CONNECT_TIMEOUT_MS = 10_000
 const LOCAL_CLOSE_GRACE_MS = 200
 const MAX_EARLY_FRAMES = 32
 const MAX_EARLY_BYTES = 1024 * 1024
+/** Classic TLS 1.3 ECDH curves — avoids large post-quantum ClientHello (ML-KEM). */
+export const CLASSIC_TLS_ECDH_CURVE = 'X25519:P-256:P-384'
+const TLS_ECDH_CURVE_MAX_LEN = 128
+const TLS_ECDH_CURVE_RE = /^[A-Za-z0-9:_+-]+$/
+/** Consecutive TLS-handshake timeouts before auto-downgrade (PMTU blackhole signature). */
+const TLS_TIMEOUT_DOWNGRADE_THRESHOLD = 2
+const PMTU_HINT =
+  'possible small-MTU / PMTU blackhole with post-quantum TLS (ML-KEM). ' +
+  'Try ORCA_TUNNEL_TLS_ECDH_CURVE=classic; also ensure relay :443 clamps TCP MSS (e.g. 1360) and tcp_mtu_probing=1'
 
 /** Force-destroy a TCP socket (native WS has no terminate()). */
 export function killSocket(s, reset = true) {
@@ -162,6 +171,52 @@ function boundedMs(value, fallback, min, max) {
   return Number.isInteger(value) && value >= min && value <= max ? value : fallback
 }
 
+/**
+ * Parse ORCA_TUNNEL_TLS_ECDH_CURVE.
+ * - unset / empty / `auto` → Node/OpenSSL defaults (may include ML-KEM on Node 24+)
+ * - `classic` → X25519:P-256:P-384
+ * - explicit allowlisted curve list → used as-is
+ * Invalid values fall back to auto with a warn message (caller logs it).
+ * @param {string | undefined | null} raw
+ * @returns {{ mode: 'auto' | 'classic' | 'explicit', ecdhCurve: string | null, warn: string | null }}
+ */
+export function resolveTlsEcdhCurve(raw) {
+  if (raw == null) return { mode: 'auto', ecdhCurve: null, warn: null }
+  const trimmed = String(raw).trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return { mode: 'auto', ecdhCurve: null, warn: null }
+  }
+  if (trimmed.toLowerCase() === 'classic') {
+    return { mode: 'classic', ecdhCurve: CLASSIC_TLS_ECDH_CURVE, warn: null }
+  }
+  if (
+    trimmed.length > TLS_ECDH_CURVE_MAX_LEN ||
+    !TLS_ECDH_CURVE_RE.test(trimmed) ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return {
+      mode: 'auto',
+      ecdhCurve: null,
+      warn:
+        `invalid ORCA_TUNNEL_TLS_ECDH_CURVE (need auto|classic|curve list ` +
+        `[A-Za-z0-9:_+-], max ${TLS_ECDH_CURVE_MAX_LEN}); falling back to auto`
+    }
+  }
+  // OpenSSL preflight — charset-valid names can still be unknown curves.
+  try {
+    tls.createSecureContext({ ecdhCurve: trimmed })
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    return {
+      mode: 'auto',
+      ecdhCurve: null,
+      warn:
+        `invalid ORCA_TUNNEL_TLS_ECDH_CURVE=${trimmed} (OpenSSL rejected: ${detail}); falling back to auto`
+    }
+  }
+  return { mode: 'explicit', ecdhCurve: trimmed, warn: null }
+}
+
 /** Normalize WS message data to Uint8Array (Blob / ArrayBuffer / views). */
 export async function toUint8Array(data) {
   if (data == null) return new Uint8Array(0)
@@ -205,6 +260,7 @@ export function loadBridgeConfig(envMap = process.env) {
   if (scheme === 'ws' && !loopback) {
     throw new Error('plaintext ws:// is only allowed for loopback hosts')
   }
+  const tlsEcdh = resolveTlsEcdhCurve(get('ORCA_TUNNEL_TLS_ECDH_CURVE', 'auto'))
   return {
     relayHost: host,
     serverId,
@@ -221,6 +277,9 @@ export function loadBridgeConfig(envMap = process.env) {
     authTimeoutMs: boundedMs(
       Number(get('ORCA_TUNNEL_AUTH_TIMEOUT_MS')), DEFAULT_AUTH_TIMEOUT_MS, 100, 120_000
     ),
+    tlsEcdhCurveMode: tlsEcdh.mode,
+    tlsEcdhCurve: tlsEcdh.ecdhCurve,
+    tlsEcdhCurveWarn: tlsEcdh.warn,
     bridgeUrl: `${scheme}://${host}/_bridge`,
     secrets: [token]
   }
@@ -233,6 +292,7 @@ export function loadBridgeConfig(envMap = process.env) {
  *   LocalWebSocketImpl?: typeof WebSocket,
  *   signal?: AbortSignal,
  *   tlsCa?: string | Buffer | Array<string | Buffer>,
+ *   tlsEcdhCurve?: string | null,
  *   keepAliveInitialDelayMs?: number,
  *   connectTimeoutMs?: number,
  *   authTimeoutMs?: number,
@@ -278,6 +338,68 @@ export async function runBridgeDaemon(cfg, opts = {}) {
   const secrets = cfg.secrets
   /** Optional PEM CA bundle for tests (never disables verification). */
   const tlsCa = opts.tlsCa
+
+  if (cfg.tlsEcdhCurveWarn) log('warn', cfg.tlsEcdhCurveWarn, secrets)
+
+  /** @type {'auto' | 'classic' | 'explicit'} */
+  const configuredCurveMode = cfg.tlsEcdhCurveMode ?? 'auto'
+  /** Effective ecdhCurve for tls.connect; null = Node/OpenSSL default. */
+  let effectiveEcdhCurve =
+    opts.tlsEcdhCurve !== undefined ? opts.tlsEcdhCurve : (cfg.tlsEcdhCurve ?? null)
+  let autoDowngraded = false
+  let consecutiveTlsTimeouts = 0
+  /** After classic also fails consecutively, alternate with defaults to avoid permanent stuck. */
+  let alternateWithDefault = false
+  /** Log the long PMTU advisory at most once per process to avoid reconnect spam. */
+  let pmtuHintLogged = false
+
+  const describeCurve = () => {
+    if (effectiveEcdhCurve == null) return 'node-default'
+    if (effectiveEcdhCurve === CLASSIC_TLS_ECDH_CURVE) {
+      return autoDowngraded ? 'classic (auto-downgraded)' : 'classic'
+    }
+    return effectiveEcdhCurve
+  }
+
+  /**
+   * @param {'tls-handshake-timeout' | 'other'} endReason
+   * @param {string} [attemptCurveLabel] curve label actually used for this dial
+   */
+  const noteConnectAttemptEnd = (endReason, attemptCurveLabel = describeCurve()) => {
+    if (endReason !== 'tls-handshake-timeout') {
+      consecutiveTlsTimeouts = 0
+      return
+    }
+    if (configuredCurveMode !== 'auto') return
+    consecutiveTlsTimeouts++
+    if (!autoDowngraded && consecutiveTlsTimeouts >= TLS_TIMEOUT_DOWNGRADE_THRESHOLD) {
+      autoDowngraded = true
+      alternateWithDefault = false
+      effectiveEcdhCurve = CLASSIC_TLS_ECDH_CURVE
+      consecutiveTlsTimeouts = 0
+      log(
+        'warn',
+        `consecutive TLS handshake timeouts; switching to classic curves ${CLASSIC_TLS_ECDH_CURVE} ` +
+          `to avoid post-quantum ClientHello PMTU blackholes (TLS 1.3 + cert verify unchanged)`,
+        secrets
+      )
+      return
+    }
+    if (autoDowngraded && consecutiveTlsTimeouts >= TLS_TIMEOUT_DOWNGRADE_THRESHOLD) {
+      consecutiveTlsTimeouts = 0
+      // Probe the other side of the pair; attribute the failure to *this* attempt's curve.
+      const nextIsDefault = !alternateWithDefault
+      alternateWithDefault = nextIsDefault
+      effectiveEcdhCurve = nextIsDefault ? null : CLASSIC_TLS_ECDH_CURVE
+      const nextLabel = nextIsDefault ? 'node-default' : 'classic'
+      log(
+        'warn',
+        `ECDH ${attemptCurveLabel} also timing out; next attempt will use ${nextLabel} ` +
+          `(likely network outage, not PMTU)`,
+        secrets
+      )
+    }
+  }
 
   /**
    * @typedef {{
@@ -662,7 +784,15 @@ export async function runBridgeDaemon(cfg, opts = {}) {
     }
   }
 
-  const dialBridge = (onReady, onError) => {
+  /**
+   * @param {(ws: any) => void} onReady
+   * @param {(err: unknown) => void} onError
+   * @param {{
+   *   onPhase?: (phase: 'tcp' | 'tls' | 'ws-upgrade') => void,
+   *   getPhase?: () => 'tcp' | 'tls' | 'ws-upgrade'
+   * }} [phaseCtl]
+   */
+  const dialBridge = (onReady, onError, phaseCtl = {}) => {
     const target = new URL(cfg.bridgeUrl)
     const useTls = target.protocol === 'wss:'
     if (!useTls && target.protocol !== 'ws:') {
@@ -682,6 +812,12 @@ export async function runBridgeDaemon(cfg, opts = {}) {
     let clientSock = null
     let upstream = null
     let disposed = false
+    /** @type {'tcp' | 'tls' | 'ws-upgrade'} */
+    let phase = 'tcp'
+    const setPhase = (next) => {
+      phase = next
+      phaseCtl.onPhase?.(next)
+    }
     const hostRewrite = { buf: null, done: false }
 
     const disposeProxy = () => {
@@ -730,15 +866,25 @@ export async function runBridgeDaemon(cfg, opts = {}) {
       }
       clientSock = sock
       try {
-        upstream = useTls
-          ? tls.connect({
-              host: connectHost,
-              port: targetPort,
-              servername,
-              rejectUnauthorized: true,
-              ...(tlsCa ? { ca: tlsCa } : {})
-            })
-          : net.connect(targetPort, connectHost)
+        if (useTls) {
+          const curve = effectiveEcdhCurve
+          upstream = tls.connect({
+            host: connectHost,
+            port: targetPort,
+            servername,
+            rejectUnauthorized: true,
+            ...(tlsCa ? { ca: tlsCa } : {}),
+            ...(curve ? { ecdhCurve: curve } : {})
+          })
+          // TCP up but TLS handshake pending — PMTU-blackhole signature lives here.
+          upstream.once('connect', () => {
+            if (phase === 'tcp') setPhase('tls')
+          })
+          upstream.once('secureConnect', () => setPhase('ws-upgrade'))
+        } else {
+          upstream = net.connect(targetPort, connectHost)
+          upstream.once('connect', () => setPhase('ws-upgrade'))
+        }
         bindPipe(sock, upstream)
       } catch (err) {
         onError(err)
@@ -771,7 +917,10 @@ export async function runBridgeDaemon(cfg, opts = {}) {
       }
       onReady(ws)
     })
-    return disposeProxy
+    return {
+      dispose: disposeProxy,
+      getPhase: () => phase
+    }
   }
 
   // An attempt owns its transport and timers from dialing through disconnection.
@@ -779,18 +928,32 @@ export async function runBridgeDaemon(cfg, opts = {}) {
     new Promise((resolve) => {
       let settled = false
       let authenticated = false
+      let endNoted = false
       let ws = null
-      let disposeProxy = null
+      /** @type {{ dispose: () => void, getPhase: () => 'tcp' | 'tls' | 'ws-upgrade' } | null} */
+      let dial = null
       let authTimer = null
       let heartbeatTimer = null
       let heartbeatReplyTimer = null
       let softDeathTimer = null
       let lastActivityAt = 0
       let inbound = Promise.resolve()
+      /** @type {'tcp' | 'tls' | 'ws-upgrade' | 'auth'} */
+      let connectPhase = 'tcp'
+      const attemptCurveLabel = describeCurve()
 
-      const finish = () => {
+      /** @param {'tls-handshake-timeout' | 'other'} endReason */
+      const noteEnd = (endReason) => {
+        if (endNoted) return
+        endNoted = true
+        noteConnectAttemptEnd(endReason, attemptCurveLabel)
+      }
+
+      const finish = (ok = false) => {
         if (settled) return
         settled = true
+        // Non-TLS ends (remote close, abort, dial errors already via fail) must reset the streak.
+        if (!ok) noteEnd('other')
         cancelConnectOnce = null
         clearTimeout(connectTimer)
         clearTimeout(authTimer)
@@ -798,7 +961,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
         clearTimeout(heartbeatReplyTimer)
         clearTimeout(softDeathTimer)
         bridge = null
-        disposeProxy?.()
+        dial?.dispose()
         for (const session of locals.values()) {
           destroyLocal(session, CLOSE.NORMAL, 'bridge unavailable', true)
         }
@@ -814,13 +977,15 @@ export async function runBridgeDaemon(cfg, opts = {}) {
             /* ignore */
           }
         }
-        resolve(false)
+        resolve(ok)
       }
 
-      const fail = (message) => {
+      /** @param {string} message @param {'tls-handshake-timeout' | 'other'} [endReason] */
+      const fail = (message, endReason = 'other') => {
         if (settled) return
+        noteEnd(endReason)
         log('warn', message, secrets)
-        finish()
+        finish(false)
       }
 
       const noteActivity = () => {
@@ -863,6 +1028,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
 
       const onOpen = () => {
         clearTimeout(connectTimer)
+        connectPhase = 'auth'
         try {
           ws.send(JSON.stringify({
             type: 'auth',
@@ -900,7 +1066,10 @@ export async function runBridgeDaemon(cfg, opts = {}) {
               authenticated = true
               bridge = ws
               reconnectAttempt = 0
+              consecutiveTlsTimeouts = 0
+              // Exact line required by upgrade-macos-bridge / upgrade-bridge-probe matchers.
               log('info', `authenticated as ${cfg.serverId}`, secrets)
+              log('info', `tls ecdh curve: ${describeCurve()}`, secrets)
               startHeartbeat(msg.heartbeatMs)
             }
             return
@@ -922,7 +1091,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
       const onClose = () => {
         ws.removeEventListener?.('error', onError)
         ws.removeEventListener?.('close', onClose)
-        finish()
+        finish(authenticated)
       }
       const onReady = (socket) => {
         ws = socket
@@ -932,10 +1101,40 @@ export async function runBridgeDaemon(cfg, opts = {}) {
         ws.addEventListener('error', onError)
       }
 
-      cancelConnectOnce = finish
-      const connectTimer = setTimeout(() => fail('connect timeout'), connectTimeoutMs)
+      const onConnectTimeout = () => {
+        if (settled) return
+        const phase = dial?.getPhase?.() ?? connectPhase
+        if (phase === 'tls') {
+          if (!pmtuHintLogged) {
+            log('warn', `TLS handshake timeout (ecdh: ${attemptCurveLabel}); ${PMTU_HINT}`, secrets)
+            pmtuHintLogged = true
+          } else {
+            log('warn', `TLS handshake timeout (ecdh: ${attemptCurveLabel})`, secrets)
+          }
+          // Keep exact trailing phrase for upgrade-macos-bridge + existing tests.
+          fail('connect timeout', 'tls-handshake-timeout')
+          return
+        }
+        if (phase === 'tcp') {
+          log('warn', 'TCP connect timeout', secrets)
+        } else if (phase === 'ws-upgrade') {
+          log('warn', 'WebSocket upgrade timeout', secrets)
+        }
+        fail('connect timeout', 'other')
+      }
+
+      cancelConnectOnce = () => finish(false)
+      const connectTimer = setTimeout(onConnectTimeout, connectTimeoutMs)
       try {
-        disposeProxy = dialBridge(onReady, (err) => fail(`bridge dial failed: ${err}`))
+        dial = dialBridge(
+          onReady,
+          (err) => fail(`bridge dial failed: ${err}`),
+          {
+            onPhase: (phase) => {
+              connectPhase = phase
+            }
+          }
+        )
       } catch (err) {
         fail(`bridge dial failed: ${err}`)
       }
@@ -957,7 +1156,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
 
   try {
     while (!stopped) {
-      log('info', `connecting ${cfg.bridgeUrl}`, secrets)
+      log('info', `connecting ${cfg.bridgeUrl} (tls ecdh: ${describeCurve()})`, secrets)
       await connectOnce()
       if (stopped) break
       const delay = Math.min(backoffMaxMs, backoffBaseMs * 2 ** Math.min(reconnectAttempt++, 31))

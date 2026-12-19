@@ -120,7 +120,7 @@ sudo bash deploy/bridge/install-bridge.sh \
 bash deploy/bridge/install-bridge.sh --dry-run
 ```
 
-Env file: `/etc/orca-tunnel/orca-tunnel-bridge.env` (`0600`; pass `--force` to overwrite). Unit: `orca-tunnel-bridge`. Optional: `--local-port`, `--prefix`. Env vars: `ORCA_TUNNEL_RELAY_HOST`, `ORCA_TUNNEL_SERVER_ID`, `ORCA_TUNNEL_TOKEN`, `ORCA_TUNNEL_LOCAL_PORT`, `ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK` (`1` only enables plaintext `ws://` on loopback).
+Env file: `/etc/orca-tunnel/orca-tunnel-bridge.env` (`0600`; pass `--force` to overwrite). Unit: `orca-tunnel-bridge`. Optional: `--local-port`, `--prefix`. Env vars: `ORCA_TUNNEL_RELAY_HOST`, `ORCA_TUNNEL_SERVER_ID`, `ORCA_TUNNEL_TOKEN`, `ORCA_TUNNEL_LOCAL_PORT`, `ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK` (`1` only enables plaintext `ws://` on loopback), optional `ORCA_TUNNEL_TLS_ECDH_CURVE` (`auto` / `classic` / explicit curves).
 
 The bridge uses the relay's advertised heartbeat interval (clamped to 1–60 seconds, with a 20-second fallback). It reconnects when no valid bridge frame arrives within one interval of a ping or when total inbound inactivity reaches the greater of 2.5 intervals and 15 seconds.
 
@@ -130,7 +130,49 @@ The bridge uses the relay's advertised heartbeat interval (clamped to 1–60 sec
 | `ORCA_TUNNEL_CONNECT_TIMEOUT_MS` (TCP/TLS/WebSocket handshake) | 15000 | 100–120000 |
 | `ORCA_TUNNEL_AUTH_TIMEOUT_MS` (after sending auth) | 10000 | 100–120000 |
 
+| Optional TLS curve variable | Values | Behavior |
+| --- | --- | --- |
+| `ORCA_TUNNEL_TLS_ECDH_CURVE` | `auto` (default), `classic`, or an explicit allowlisted list (e.g. `X25519:P-256`) | `auto` uses Node/OpenSSL defaults and, after **2 consecutive TLS handshake timeouts**, downgrades to classic `X25519:P-256:P-384` (TLS 1.3 + cert verify unchanged). `classic` pins those curves immediately. Invalid values warn and fall back to `auto`. |
+
 Omitted or out-of-range values use the defaults.
+
+### Relay path MTU / PMTU blackhole baseline
+
+Node 24+ / OpenSSL 3.5 may offer post-quantum `X25519MLKEM768`, which can inflate the TLS 1.3 `ClientHello` past a small path MTU and hang the handshake when ICMP fragmentation-needed is filtered (PMTU blackhole). Application-side classic curves shrink the hello; they do **not** replace kernel-level protection for later large frames.
+
+Recommended complementary relay ops baseline on the public `:443` path (prefer the idempotent helper `deploy/vps/mss-clamp.example.sh`):
+
+```sh
+# Enable TCP MTU probing (sysctl; persist via /etc/sysctl.d/)
+sysctl -w net.ipv4.tcp_mtu_probing=1
+
+# nftables (inet covers IPv4+IPv6; one atomic nft -f transaction — failure keeps prior rules)
+nft -f - <<'EOF'
+add table inet orca_mss_clamp
+flush table inet orca_mss_clamp
+table inet orca_mss_clamp {
+  chain input {
+    type filter hook input priority mangle; policy accept;
+    tcp dport 443 tcp flags syn / syn,rst tcp option maxseg size set 1360
+  }
+  chain output {
+    type filter hook output priority mangle; policy accept;
+    tcp sport 443 tcp flags syn / syn,rst tcp option maxseg size set 1360
+  }
+}
+EOF
+
+# iptables / ip6tables fallback (-t mangle, SYN-only, -C for idempotency)
+iptables -t mangle -C INPUT -p tcp --dport 443 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360 2>/dev/null || \
+  iptables -t mangle -A INPUT -p tcp --dport 443 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360
+iptables -t mangle -C OUTPUT -p tcp --sport 443 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360 2>/dev/null || \
+  iptables -t mangle -A OUTPUT -p tcp --sport 443 --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1360
+# ip6tables: use MSS-20 (floor 536), same flags / mangle hooks; warn if ip6tables is missing
+```
+
+Desktop plugin hosts use `globalThis.WebSocket` and cannot set `ecdhCurve`; the panel Diagnose card surfaces the MSS / PMTU checklist when consecutive **pre-open** connect timeouts are detected on the same relay host.
+
+When upgrading an existing macOS headless bridge with the locked `v0.3.0 → v0.3.1` upgrader, do **not** add `ORCA_TUNNEL_TLS_ECDH_CURVE` to `.env` (that script’s static `.env` allowlist has 9 keys and does not include this variable). Newer releases default to `auto` with zero config.
 
 ## Fleet API (`GET /api/servers`)
 

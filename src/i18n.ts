@@ -140,6 +140,8 @@ const EN = {
   'bridge.errConnectFailed': 'Bridge connection failed',
   'bridge.errHeartbeatTimeout': 'Bridge heartbeat timed out',
   'bridge.errSoftDeathTimeout': 'Bridge response timed out (soft timeout)',
+  'bridge.hintPmtuBlackhole':
+    'Repeated bridge connect timeouts. On small-MTU / PMTU-blackhole networks, Node 24+ post-quantum TLS (ML-KEM) can inflate ClientHello past path MTU. Ensure the relay :443 path clamps TCP MSS (e.g. 1360) and enables tcp_mtu_probing; headless bridges can set ORCA_TUNNEL_TLS_ECDH_CURVE=classic',
 
   'pairing.errInputTooLarge': 'Pairing input too large',
   'pairing.errNoCode': 'No pairing code found',
@@ -243,6 +245,8 @@ const EN = {
   'diagnose.item.health': 'Relay health',
   'diagnose.item.auth': 'Auth',
   'diagnose.item.localOrca': 'Local Orca',
+  'diagnose.pmtuHint':
+    'If Connect hangs with timeouts on restricted networks: check relay :443 bidirectional TCP MSS clamp (≈1360) and net.ipv4.tcp_mtu_probing=1. Desktop WebSocket cannot set TLS curves; headless bridges use ORCA_TUNNEL_TLS_ECDH_CURVE=auto|classic.',
 
   'fleet.autoRefresh': 'Auto-refresh while panel is open',
   'fleet.lastSeen': 'Last seen',
@@ -407,6 +411,8 @@ const ZH_CN: Record<MessageKey, string> = {
   'bridge.errConnectFailed': '桥接连接失败',
   'bridge.errHeartbeatTimeout': '桥接心跳响应超时',
   'bridge.errSoftDeathTimeout': '桥接响应超时（软超时）',
+  'bridge.hintPmtuBlackhole':
+    '桥接连续连接超时。在小 MTU / PMTU 黑洞网络上，Node 24+ 后量子 TLS（ML-KEM）可能使 ClientHello 超过路径 MTU。请确认中继 443 路径钳制 TCP MSS（例如 1360）并启用 tcp_mtu_probing；无头桥接可设置 ORCA_TUNNEL_TLS_ECDH_CURVE=classic',
 
   'pairing.errInputTooLarge': '配对输入过长',
   'pairing.errNoCode': '未找到有效的配对码',
@@ -510,6 +516,8 @@ const ZH_CN: Record<MessageKey, string> = {
   'diagnose.item.health': '中继健康',
   'diagnose.item.auth': '鉴权',
   'diagnose.item.localOrca': '本地 Orca',
+  'diagnose.pmtuHint':
+    '若在受限网络上 Connect 持续超时：检查中继 443 双向 TCP MSS 钳制（约 1360）与 net.ipv4.tcp_mtu_probing=1。桌面 WebSocket 无法设置 TLS 曲线；无头桥接使用 ORCA_TUNNEL_TLS_ECDH_CURVE=auto|classic。',
 
   'fleet.autoRefresh': '面板开启时自动刷新',
   'fleet.lastSeen': '最近心跳',
