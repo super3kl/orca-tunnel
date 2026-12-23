@@ -15,13 +15,11 @@
 - **无头 Linux 桥接** — `deploy/bridge/install-bridge.sh` + `bridge-daemon.mjs`，无需 Orca 桌面端
 - **VPS 一键升级** — `install-vps.sh --upgrade` 保留 `/etc/orca-tunnel/orca-tunnel.env`，刷新代码、重启单元并探测 `/health`
 
-## v0.3.2 更新内容
+## v0.3.3 更新内容
 
-- **检查更新** — 可随时点击 **更新 → 检查更新**。**中继配置** 中的 **自动检查更新** 默认关闭；开启后，插件每 24 小时查询一次公开的 GitHub Releases 和 Tags，不发送本机配置或令牌。没有有效的 GitHub 数据时，面板会显示近期 Fleet 快照中的最高版本，仅供参考。
-- **选择版本** — 展开 **版本与操作指引** 可查看发布摘要、忽略某个新版本或恢复提醒。Fleet 按节点平台和安装方式显示升级步骤，面板不会在你的机器上执行升级命令。
-- **macOS 无头桥接** — `deploy/bridge/upgrade-macos-bridge.sh` 仅支持 **v0.3.0 → v0.3.1**，不能升至 v0.3.2。脚本从本地读取升级文件并校验哈希，不下载软件包，支持备份和回滚。正式健康检查仍需通过 HTTPS/WSS 访问中继。对健康的 v0.3.1 桥接重复执行时，默认不替换桥接程序或配置、不重启服务。
-  - 需在 `~/.nvm` 下安装 Node 24。在含脚本及 v0.3.1 标签的可信仓库根目录执行 `bash deploy/bridge/upgrade-macos-bridge.sh --git-repo . --git-ref v0.3.1 --dry-run` 预检。
-  - 正式操作前请确认独立 SSH 通道可用。非预检模式下，脚本强制检查本机 SSH 端口 `127.0.0.1:22` 是否正在监听，本地控制台不能替代此项检查。
+- **面板内移动端配对二维码** — 生成或改写移动端配对链接后，面板绘制可扫码的 Box 游程二维码，并带无缝四模块静区。插件树不再写盘；最新配对仅保存在 worker 内存中，带短时 TTL，TTL 内面板重挂时可尝试恢复，直到过期或中继、节点、令牌变更。
+- **小 MTU TLS 握手** — 无头桥接默认 `ORCA_TUNNEL_TLS_ECDH_CURVE=auto`。连续两次 TLS 握手超时后，下次使用经典曲线重试以缩小 ClientHello，绕开可能的 PMTU 黑洞。TLS 版本与证书校验不变。桌面端 Diagnose 在连续预开启超时后仍会给出 MSS / PMTU 检查清单。
+- **中继双栈 MSS 钳制基线** — 公网 `:443` 运维说明与 `deploy/vps/mss-clamp.example.sh` 记录 IPv4/IPv6 SYN MSS 钳制及 TCP MTU probing。它与应用层曲线回落互补，不改变已锁定的 macOS `v0.3.0 → v0.3.1` 升级脚本。
 
 ## 架构
 
@@ -97,7 +95,7 @@ orca plugin update super3kl.orca-tunnel
 # `orca plugin update --all` 会更新本机全部已安装插件（不只本插件）。
 ```
 
-在 **Orca Tunnel** 面板中：填写 **Relay host**（如 `orca.example.com`）、**Server ID**（每机唯一）、保存 Bearer token，然后点 **Connect**。可用 **Generate Desktop / Mobile**、扫描 QR，或将 `orca://pair?code=…` 粘贴到改写配对。随时切换 **EN / 中文**；点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.2`），并验证 `GET /api/servers` 鉴权。
+在 **Orca Tunnel** 面板中：填写 **Relay host**（如 `orca.example.com`）、**Server ID**（每机唯一）、保存 Bearer token，然后点 **Connect**。可用 **Generate Desktop / Mobile**、扫描 QR，或将 `orca://pair?code=…` 粘贴到改写配对。随时切换 **EN / 中文**；点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.3`），并验证 `GET /api/servers` 鉴权。
 
 本地开发加载（交互式审批）：
 
@@ -189,7 +187,7 @@ iptables -t mangle -C OUTPUT -p tcp --sport 443 --tcp-flags SYN,RST SYN -j TCPMS
       "connectedAt": 0,
       "lastSeenAt": 0,
       "activeSessions": 0,
-      "meta": { "platform": "darwin", "version": "0.3.2", "mode": "plugin" }
+      "meta": { "platform": "darwin", "version": "0.3.3", "mode": "plugin" }
     }
   ]
 }
