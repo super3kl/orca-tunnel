@@ -87,31 +87,32 @@ test('update controls are independent, bilingual, and require confirmation to di
     assert.equal(view.find({ type: 'Select' }), null)
     await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
     assert.ok(view.find({ text: 'Sample release notes' }))
-    assert.equal(view.find({ type: 'Link' })?.props.href, 'https://github.com/super3kl/orca-tunnel/releases/tag/v0.3.4')
-    await view.press({ text: 'Ignore v0.3.4' })
+    assert.equal(view.find({ type: 'Link' })?.props.href, 'https://github.com/super3kl/orca-tunnel/releases/tag/v0.3.5')
+    await view.press({ text: 'Ignore v0.3.5' })
     await view.press({ text: 'Check for updates' })
     assert.equal(checks, 1)
-    assert.ok(view.find({ text: 'Ignored v0.3.4' }))
+    assert.ok(view.find({ text: 'Ignored v0.3.5' }))
     await view.press({ text: '中文' })
     assert.ok(view.find({ label: '自动检查更新' }))
     assert.equal(view.valueOf({ label: '节点 ID' }), 'draft')
     await view.press({ text: '恢复提醒' })
     assert.equal(data.ignoredVersion, null)
-    assert.ok(view.find({ text: '忽略此版本 v0.3.4' }))
+    assert.ok(view.find({ text: '忽略此版本 v0.3.5' }))
     await view.select({ label: '目标版本' }, '0.3.1')
     assert.ok(view.find({ text: '仅标签（无发布说明）' }))
     assert.equal(view.find({ type: 'Link' })?.props.href, 'https://github.com/super3kl/orca-tunnel/tree/v0.3.1')
     await view.select({ label: '目标版本' }, '0.3.0')
-    assert.ok(view.find({ type: 'Callout' }))
-    assert.equal(view.find({ label: '核对本机插件' }), null)
-    await view.press({ text: '已了解风险，显示降级命令' })
-    const install = view.find({ label: /按 Git 标签切版/ })
-    assert.equal(install?.props.value, 'orca plugin install super3kl/orca-tunnel@v0.3.0 --environment local')
-    assert.equal(install?.props.onChange, undefined)
+    assert.equal(view.find({ type: 'Callout', text: /降级到 v0\.3\.0/ }), null)
+    assert.equal(view.find({ text: '已了解风险，显示降级命令' }), null)
+    assert.equal(view.valueOf({ label: '核对本机插件' }), 'orca plugin list --environment local --json')
+    assert.equal(view.find({ label: /按 Git 标签切版/ }), null)
+    assert.equal(view.find({ label: /跟随安装来源/ }), null)
+    assert.ok(view.find({ text: /低于 v0\.3\.4 的历史版本使用旧插件 ID/ }))
     assert.ok(view.find({ text: /⌘C \/ Ctrl\+C/ }))
-    await view.select({ label: '目标版本' }, '0.3.4')
+    await view.select({ label: '目标版本' }, '0.3.5')
     await view.select({ label: '目标版本' }, '0.3.0')
-    assert.equal(view.find({ label: '核对本机插件' }), null)
+    assert.equal(view.find({ text: '已了解风险，显示降级命令' }), null)
+    assert.ok(view.find({ text: /低于 v0\.3\.4 的历史版本使用旧插件 ID/ }))
     data = { ...data, checking: true, errorCode: 'updates.timeout' }
     await view.post('orcaTunnel.updatesChanged', {})
     assert.ok(view.find({ text: '检查中…' })?.disabled)
@@ -146,7 +147,7 @@ test('Fleet compares the selected GitHub target and gates read-only instructions
   const view = await mount(panel, { host, locale: 'en' })
   const manage = (i: number) => view.toggle(view.findAll({ type: 'Collapsible', label: 'Manage / upgrade guide' })[i]!)
   try {
-    assert.equal(view.find({ text: '0.3.0 → 0.3.4' })?.props.tone, 'warning')
+    assert.equal(view.find({ text: '0.3.0 → 0.3.5' })?.props.tone, 'warning')
     assert.equal(view.findAll({ type: 'Badge', text: 'Unknown version' }).length, 2)
     assert.equal(view.find({ text: 'v0.4.0' })?.props.tone, 'neutral')
     await manage(4)
@@ -168,16 +169,155 @@ test('Fleet compares the selected GitHub target and gates read-only instructions
     assert.ok(view.find({ text: /preserve \.env/ }))
     await manage(2)
     assert.equal(view.valueOf({ label: 'Check the local installation' }), 'orca plugin list --environment local --json')
-    assert.equal(view.valueOf({ label: /Follow installed/ }), 'orca plugin update super3kl.orca-tunnel --environment local')
-    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.1 --environment local')
+    assert.equal(view.find({ label: /Follow installed/ }), null)
+    assert.equal(view.find({ label: /Install this Git tag/ }), null)
+    assert.ok(view.find({ text: /Versions below v0\.3\.4 use the previous plugin ID/ }))
     await manage(3)
     assert.ok(view.find({ text: /Verify the node version/ }))
     assert.equal(view.find({ label: /Install this Git tag/ }), null)
     await manage(4)
-    assert.ok(view.find({ text: /show downgrade commands/ }))
+    assert.equal(view.find({ text: /show downgrade commands/ }), null)
+    assert.ok(view.find({ text: /Versions below v0\.3\.4 use the previous plugin ID/ }))
     assert.equal(view.find({ label: /Install this Git tag/ }), null)
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.warnings, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('desktop upgrade guide blocks in-place switches to pre-0.3.4 tags and keeps headless instructions', async () => {
+  const host = mockHost({ requests: {
+    'orcaTunnel.getState': baseState({ hasToken: true, fleet: sampleFleet({ servers: [
+      { serverId: 'mac-headless', connectedAt: NOW, lastSeenAt: NOW, activeSessions: 0, endpoint: null,
+        meta: { platform: 'darwin', mode: 'headless', version: '0.3.0' } },
+      { serverId: 'linux-headless', connectedAt: NOW, lastSeenAt: NOW, activeSessions: 0, endpoint: null,
+        meta: { platform: 'linux', mode: 'headless', version: '0.3.0' } },
+      { serverId: 'desk-plugin', connectedAt: NOW, lastSeenAt: NOW, activeSessions: 0, endpoint: null,
+        meta: { platform: 'linux', mode: 'plugin', version: '0.3.3' } }
+    ] }) }),
+    'orcaTunnel.getUpdates': github,
+    'orcaTunnel.fetchFleet': sampleFleet()
+  } })
+  const view = await mount(panel, { host, locale: 'en' })
+  const manage = (i: number) => view.toggle(view.findAll({ type: 'Collapsible', label: 'Manage / upgrade guide' })[i]!)
+  try {
+    await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
+    await view.select({ label: 'Target version' }, '0.3.3')
+    assert.equal(view.find({ type: 'Callout', text: /Downgrade to v0\.3\.3/ }), null)
+    assert.equal(view.find({ text: 'I understand — show downgrade commands' }), null)
+    assert.equal(view.find({ label: /Follow installed/ }), null)
+    assert.equal(view.find({ label: /Install this Git tag/ }), null)
+    assert.ok(view.find({ text: /Versions below v0\.3\.4 use the previous plugin ID/ }))
+    await view.select({ label: 'Target version' }, '0.3.1')
+    assert.equal(view.find({ text: 'I understand — show downgrade commands' }), null)
+    assert.equal(view.find({ label: /Install this Git tag/ }), null)
+    assert.ok(view.find({ text: /cannot switch or downgrade in place from super3kl\.ws-tunnel/ }))
+    await view.select({ label: 'Target version' }, '0.3.3')
+    await manage(0)
+    assert.ok(view.find({ text: /do not substitute/ }))
+    assert.equal(view.find({ label: 'Preflight' }), null)
+    await manage(1)
+    assert.equal(view.valueOf({ label: 'Verify tag commit' }), "git rev-parse --verify 'v0.3.3^{commit}'")
+    assert.equal(view.valueOf({ label: 'Inspect service' }), 'systemctl show orca-tunnel-bridge -p FragmentPath -p WorkingDirectory -p ActiveState')
+    await manage(2)
+    assert.equal(view.find({ label: /Install this Git tag/ }), null)
+    assert.ok(view.find({ text: /Versions below v0\.3\.4 use the previous plugin ID/ }))
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('desktop upgrade guide renders super3kl.ws-tunnel commands for targets at or above 0.3.4', async () => {
+  const host = mockHost({ requests: {
+    'orcaTunnel.getState': baseState({ hasToken: true, fleet: sampleFleet() }),
+    'orcaTunnel.getUpdates': github,
+    'orcaTunnel.fetchFleet': sampleFleet()
+  } })
+  const view = await mount(panel, { host, locale: 'en' })
+  try {
+    await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
+    await view.select({ label: 'Target version' }, '0.3.5')
+    assert.equal(view.valueOf({ label: 'Check the local installation' }), 'orca plugin list --environment local --json')
+    assert.equal(view.valueOf({ label: /Follow installed/ }), 'orca plugin update super3kl.ws-tunnel --environment local')
+    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.5 --environment local')
+    assert.equal(view.find({ text: /Versions below v0\.3\.4 use the previous plugin ID/ }), null)
+    await view.select({ label: 'Target version' }, '0.3.4')
+    assert.equal(view.find({ type: 'Callout', text: /Downgrade to v0\.3\.4/ }), null)
+    assert.equal(view.valueOf({ label: /Follow installed/ }), 'orca plugin update super3kl.ws-tunnel --environment local')
+    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.4 --environment local')
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('Fleet plugin nodes below 0.3.4 migrate instead of updating across plugin IDs', async () => {
+  const fleet = sampleFleet({ servers: [
+    { serverId: 'old-desk', connectedAt: NOW, lastSeenAt: NOW, activeSessions: 0, endpoint: null,
+      meta: { platform: 'linux', mode: 'plugin', version: '0.3.3' } },
+    { serverId: 'new-desk', connectedAt: NOW, lastSeenAt: NOW, activeSessions: 0, endpoint: null,
+      meta: { platform: 'linux', mode: 'plugin', version: '0.3.4' } }
+  ] })
+  const host = mockHost({ requests: {
+    'orcaTunnel.getState': baseState({ hasToken: true, fleet }),
+    'orcaTunnel.getUpdates': github,
+    'orcaTunnel.fetchFleet': fleet
+  } })
+  const view = await mount(panel, { host, locale: 'en' })
+  const manage = (i: number) => view.toggle(view.findAll({ type: 'Collapsible', label: 'Manage / upgrade guide' })[i]!)
+  try {
+    await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
+    await view.select({ label: 'Target version' }, '0.3.4')
+    await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
+    await manage(0)
+    assert.equal(view.find({ label: /Follow installed/ }), null)
+    assert.equal(view.valueOf({ label: 'Check the local installation' }), 'orca plugin list --environment local')
+    assert.equal(view.valueOf({ label: 'Disable the old desktop plugin' }), 'orca plugin disable super3kl.orca-tunnel --environment local')
+    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.4 --environment local')
+    assert.ok(view.find({ text: /Do not run update/ }))
+    await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
+    await view.select({ label: 'Target version' }, '0.3.5')
+    await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
+    await manage(1)
+    assert.equal(view.valueOf({ label: /Follow installed/ }), 'orca plugin update super3kl.ws-tunnel --environment local')
+    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.5 --environment local')
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('compatible headless 0.3.3 nodes are not asked to upgrade to desktop-only 0.3.4', async () => {
+  const fleet = sampleFleet({ servers: [
+    { serverId: 'linux-compat', connectedAt: NOW, lastSeenAt: NOW, activeSessions: 0, endpoint: null,
+      meta: { platform: 'linux', mode: 'headless', version: '0.3.3' } },
+    { serverId: 'linux-old', connectedAt: NOW, lastSeenAt: NOW, activeSessions: 0, endpoint: null,
+      meta: { platform: 'linux', mode: 'headless', version: '0.3.1' } }
+  ] })
+  const host = mockHost({ requests: {
+    'orcaTunnel.getState': baseState({ hasToken: true, fleet }),
+    'orcaTunnel.getUpdates': github,
+    'orcaTunnel.fetchFleet': fleet
+  } })
+  const view = await mount(panel, { host, locale: 'en' })
+  const manage = (i: number) => view.toggle(view.findAll({ type: 'Collapsible', label: 'Manage / upgrade guide' })[i]!)
+  try {
+    await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
+    await view.select({ label: 'Target version' }, '0.3.4')
+    assert.equal(view.find({ text: '0.3.3 → 0.3.4' }), null)
+    assert.equal(view.find({ text: 'v0.3.3' })?.props.tone, 'neutral')
+    assert.equal(view.find({ text: '0.3.1 → 0.3.4' })?.props.tone, 'warning')
+    await manage(0)
+    assert.ok(view.find({ text: /Compatible — no upgrade needed/ }))
+    assert.equal(view.find({ label: 'Verify tag commit' }), null)
+    assert.equal(view.find({ label: 'Inspect service' }), null)
+    await manage(1)
+    assert.equal(view.valueOf({ label: 'Verify tag commit' }), "git rev-parse --verify 'v0.3.4^{commit}'")
+    assert.equal(view.valueOf({ label: 'Inspect service' }), 'systemctl show orca-tunnel-bridge -p FragmentPath -p WorkingDirectory -p ActiveState')
+    assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()
   }
@@ -198,7 +338,7 @@ test('Fleet inference and stale GitHub notes never generate installation command
     await view.toggle(view.findAll({ type: 'Collapsible', label: 'Manage / upgrade guide' })[0]!)
     assert.ok(view.find({ text: 'Sample release notes' }))
     assert.equal(view.find({ label: /Install this Git tag/ }), null)
-    assert.equal(view.find({ text: 'Ignore v0.3.4' }), null)
+    assert.equal(view.find({ text: 'Ignore v0.3.5' }), null)
     assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()
@@ -236,7 +376,7 @@ test('P1-4: failed retry refresh neither locks the button nor keeps expired desk
       assert.equal(reads, 3)
       assert.equal(view.find(check)?.disabled, false)
       assert.equal(view.find(command), null)
-      assert.equal(view.find({ text: /0.3.0 → 0.3.4/ }), null)
+      assert.equal(view.find({ text: /0.3.0 → 0.3.5/ }), null)
       assert.ok(view.find({ text: /Expired GitHub cache/ }))
       assert.deepEqual(view.errors, [])
     } finally {

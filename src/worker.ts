@@ -30,6 +30,9 @@ import {
   localizeFleetResult,
   normalizeConfig,
   parseRelayAuthority,
+  DEFAULT_PLUGIN_KEY,
+  MIN_COMPAT_SERVER_VERSION,
+  PLUGIN_KEY,
   PLUGIN_VERSION,
   sanitizeFleetMeta,
   SECRET_KEYS,
@@ -238,7 +241,7 @@ function rememberDesktopPairing(pairingUrl: string, endpoint: string): Extract<P
 
 const execFileAsync = promisify(execFile)
 
-const DEFAULT_PLUGIN_KEY = 'local.orca-tunnel'
+const ALLOWED_PLUGIN_KEYS = [PLUGIN_KEY, DEFAULT_PLUGIN_KEY] as const
 const CLI_TIMEOUT_MS = 10_000
 const CLI_MAX_BUFFER = 2 * 1024 * 1024
 const FLEET_TIMEOUT_MS = 8_000
@@ -857,7 +860,7 @@ async function runDiagnose(gen: number): Promise<DiagnoseResult> {
           }
           remoteVersion = version
           const cmp =
-            version != null ? compareVersions(version, PLUGIN_VERSION) : null
+            version != null ? compareVersions(version, MIN_COMPAT_SERVER_VERSION) : null
           if (cmp != null && cmp < 0) {
             items.push({
               id: 'health',
@@ -1416,44 +1419,43 @@ function commandStatusText(): string {
 
 type PluginListEntry = { pluginKey?: unknown; status?: unknown }
 
-function pickOrcaTunnelPluginKey(plugins: PluginListEntry[]): string | null {
-  const matches = plugins.filter(
-    (p) => typeof p.pluginKey === 'string' && p.pluginKey.endsWith('.orca-tunnel')
-  )
-  if (matches.length === 0) return null
-  const running = matches.find((p) => p.status === 'running')
-  const chosen = running ?? matches[0]
-  return typeof chosen.pluginKey === 'string' ? chosen.pluginKey : null
+export function pickOrcaTunnelPluginKey(plugins: PluginListEntry[]): string | null {
+  const found = new Map<string, PluginListEntry>()
+  for (const entry of plugins) {
+    if (typeof entry.pluginKey !== 'string') continue
+    if (!(ALLOWED_PLUGIN_KEYS as readonly string[]).includes(entry.pluginKey)) continue
+    if (!found.has(entry.pluginKey)) found.set(entry.pluginKey, entry)
+  }
+  const present = ALLOWED_PLUGIN_KEYS.filter((key) => found.has(key))
+  if (present.length === 0) return null
+  const running = present.filter((key) => found.get(key)?.status === 'running')
+  return (running.length > 0 ? running : present)[0] ?? null
 }
 
-async function resolvePluginKey(runCli: RunOrcaCli): Promise<string> {
-  if (cachedPluginKey) return cachedPluginKey
+async function resolvePluginKey(
+  runCli: RunOrcaCli
+): Promise<{ key: string; cacheable: boolean }> {
+  if (cachedPluginKey) return { key: cachedPluginKey, cacheable: true }
   try {
     const { stdout } = await runCli(['plugin', 'list', '--json'])
     const parsed = JSON.parse(stdout) as {
+      ok?: unknown
       result?: { plugins?: PluginListEntry[] }
       plugins?: PluginListEntry[]
     }
-    const plugins = parsed.result?.plugins ?? parsed.plugins ?? []
-    const key = pickOrcaTunnelPluginKey(Array.isArray(plugins) ? plugins : [])
-    // Only cache a real match; never permanently cache the local fallback.
-    if (key) {
-      cachedPluginKey = key
-      return key
+    if (parsed?.ok === false) {
+      return { key: DEFAULT_PLUGIN_KEY, cacheable: false }
     }
+    const plugins = parsed.result?.plugins ?? parsed.plugins
+    if (!Array.isArray(plugins)) {
+      return { key: DEFAULT_PLUGIN_KEY, cacheable: false }
+    }
+    const key = pickOrcaTunnelPluginKey(plugins)
+    if (key) return { key, cacheable: true }
   } catch {
     // Transient list failure — fall back for this call without caching.
   }
-  return DEFAULT_PLUGIN_KEY
-}
-
-function isPluginNotFoundCode(code: string): boolean {
-  return (
-    code === 'plugin_not_found' ||
-    code === 'unknown_plugin' ||
-    code === 'not_found' ||
-    /not[_-]?found|unknown[_-]?plugin/i.test(code)
-  )
+  return { key: DEFAULT_PLUGIN_KEY, cacheable: false }
 }
 
 async function notifyStatusSafe(body: string): Promise<void> {
@@ -1481,7 +1483,8 @@ function recoverableOpenSummary(
 }
 
 async function openStatusPanel(runCli: RunOrcaCli): Promise<string> {
-  const pluginKey = await resolvePluginKey(runCli)
+  const resolved = await resolvePluginKey(runCli)
+  const pluginKey = resolved.key
   let parsed: {
     ok?: unknown
     error?: { code?: unknown; message?: unknown }
@@ -1497,6 +1500,7 @@ async function openStatusPanel(runCli: RunOrcaCli): Promise<string> {
     ])
     parsed = JSON.parse(stdout) as typeof parsed
   } catch (err) {
+    cachedPluginKey = null
     const msg = err instanceof Error ? err.message : String(err)
     const summary = recoverableOpenSummary(msg)
     await notifyStatusSafe(summary)
@@ -1504,13 +1508,12 @@ async function openStatusPanel(runCli: RunOrcaCli): Promise<string> {
   }
 
   if (parsed.ok === true) {
+    cachedPluginKey = resolved.cacheable ? pluginKey : null
     return formatStatusSummary(currentState())
   }
 
+  cachedPluginKey = null
   const code = typeof parsed.error?.code === 'string' ? parsed.error.code : ''
-  if (isPluginNotFoundCode(code)) {
-    cachedPluginKey = null
-  }
 
   if (code === 'no_workspace') {
     const summary = formatStatusSummary(currentState(), {
