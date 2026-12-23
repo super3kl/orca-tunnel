@@ -8,7 +8,7 @@
 
 - **纯 TypeScript Orca 插件** — trusted-worker 面板 + 桥接客户端，插件树无运行时 `node_modules`
 - **单进程 VPS 中转** — `server/relay-server.mjs` 将桌面 / 移动端客户端复用到局域网或无头节点
-- **移动端扫码配对** — 将 `orca://pair?code=…` 的 endpoint 改写为 `wss://<relayHost>/s/<serverId>`，并在面板内渲染 QR SVG
+- **移动端扫码配对** — 将 `orca://pair?code=…` 的 endpoint 改写为 `wss://<relayHost>/s/<serverId>`，并在面板内渲染可扫码的二维码
 - **一键连通性诊断** — 校验配置、`/health`（远端与插件版本对比）、经 `GET /api/servers` 的 Bearer 鉴权，以及本机 Orca 可达性
 - **鉴权多机在线总览** — `GET /api/servers` 返回在线节点及 platform / version / mode 元数据
 - **中英文界面** — `EN` / `中文` 一键切换，选择写入插件配置
@@ -206,7 +206,7 @@ iptables -t mangle -C OUTPUT -p tcp --sport 443 --tcp-flags SYN,RST SYN -j TCPMS
 | Bearer 比较 | 常量时间 SHA-256 摘要（`timingSafeEqual`） |
 | HTTP 拉取 | `redirect: 'manual'` — 意外重定向视为失败 |
 | 正文 / 流式限额 | 诊断与 fleet 响应有字节上限；中继 `ORCA_TUNNEL_MAX_PAYLOAD_BYTES`（默认 16 MiB） |
-| 日志 | `redactSecrets()` 剥离 token / deviceToken / publicKeyB64 / 配对 URL |
+| 日志 | `redactSecrets()` 剥离 token / deviceToken / publicKeyB64 / 配对 URL / Bearer 凭据 |
 | `/health` | 仅 `{ ok, version }` — 不枚举桥接或 serverId |
 | 桥接鉴权 | 首帧 JSON + 常量时间 token 比较 |
 
@@ -234,7 +234,7 @@ bash -n deploy/bridge/install-bridge.sh
 bash deploy/bridge/install-bridge.sh --dry-run
 ```
 
-请勿提交 `node_modules/`、`.orca/` 或 `assets/qr-latest.svg`（本地 QR 临时文件）。
+请勿提交 `node_modules/` 或 `.orca/`。
 
 ## 发布
 

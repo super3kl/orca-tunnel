@@ -1,7 +1,14 @@
 import { defineCheck } from 'orca/testing'
 import { PLUGIN_VERSION, type UpdateView } from './protocol.ts'
+import { encodeQrRuns } from './qr.ts'
 
 const NOW = 1_765_000_000_000
+const MOBILE_PAIRING_URL = `orca://pair?code=${'A'.repeat(364 - 'orca://pair?code='.length)}`
+const MOBILE_QR = encodeQrRuns(MOBILE_PAIRING_URL, { ecc: 'L' })
+if (!MOBILE_QR.ok) {
+  throw new Error('mobileQr fixture failed to encode a 364-character pairing URL')
+}
+const MOBILE_QR_EXPIRES_AT = Date.now() + 10 * 60 * 1000
 
 export const github: UpdateView = {
   currentVersion: PLUGIN_VERSION, latestVersion: '0.3.3', source: 'github',
@@ -190,9 +197,25 @@ export default defineCheck({
       },
       'orcaTunnel.generatePairing': {
         ok: true as const,
-        pairingUrl:
-          'orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzczovL29yY2EuZXhhbXBsZS5jb20vcy9kZXNrLTEiLCJkZXZpY2VUb2tlbiI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIiwiHB1ibGljS2V5QjY0IjoicCIsInNjb3BlIjoibW9iaWxlIn0',
-        endpoint: 'wss://orca.example.com/s/desk-1'
+        pairingUrl: MOBILE_PAIRING_URL,
+        endpoint: 'wss://orca.example.com/s/desk-1',
+        expiresAt: MOBILE_QR_EXPIRES_AT,
+        qrRows: MOBILE_QR.rows,
+        qrDim: MOBILE_QR.dim,
+        qrVersion: MOBILE_QR.version
+      },
+      'orcaTunnel.getLatestPairing': {
+        ok: true as const,
+        pairing: {
+          mode: 'mobile' as const,
+          pairingUrl: MOBILE_PAIRING_URL,
+          endpoint: 'wss://orca.example.com/s/desk-1',
+          qrRows: MOBILE_QR.rows,
+          qrDim: MOBILE_QR.dim,
+          qrVersion: MOBILE_QR.version,
+          createdAt: Date.now(),
+          expiresAt: MOBILE_QR_EXPIRES_AT
+        }
       }
     }
   },

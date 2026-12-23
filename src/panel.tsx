@@ -16,7 +16,6 @@ import {
   EmptyState,
   env,
   Heading,
-  Image,
   Input,
   Link,
   plugin,
@@ -58,8 +57,12 @@ import {
   type BridgeStatus,
   type DiagnoseResult,
   type FleetResult,
-  type RelayConfig
+  type RelayConfig,
+  type QrRun,
+  PAIRING_URL_DISPLAY_MAX
 } from './protocol.ts'
+import { redactSecrets } from './pairing.ts'
+import { countQrRunNodes, QR_MODULE_PX, QR_NODE_BUDGET } from './qr.ts'
 
 const loading = atom(true)
 const status = atom<BridgeStatus>('stopped')
@@ -81,6 +84,7 @@ const savedLocalOrcaPort = atom('6768')
 const savedAutoConnect = atom(false)
 const savedAllowInsecureLoopback = atom(false)
 const savedConfigGen = atom(0)
+const savedPairingEpoch = atom(0)
 const configuredLocale = atom<Locale | undefined>(undefined)
 
 const fleet = atom<FleetResult | null>(null)
@@ -171,14 +175,20 @@ const draftAutoConnect = atom(false)
 const draftToken = atom('')
 const pairingInput = atom('')
 const pairingOutput = atom('')
-const pairingQrAsset = atom<string | null>(null)
+const pairingQrRows = atom<QrRun[][] | null>(null)
+const pairingQrDim = atom(0)
 const pairingQrError = atom<MessageKey | null>(null)
-const pairingQrRev = atom(0)
+const pairingBusy = atom(false)
 const pairingManualOpen = atom(false)
+const pairingExpiresAt = atom<number | null>(null)
+let pairingOpSeq = 0
+let pairingExpiryTimer: ReturnType<typeof setTimeout> | undefined
 const settingsExpanded = atom(true)
 /** Once true, status broadcasts must not auto-collapse an expanded settings section. */
 let settingsUserExpanded = false
 let sawConnected = false
+/** Skip pairing-cache invalidation until the first getState/status snapshot. */
+let pairingStatusPrimed = false
 
 const diagnoseLoading = atom(false)
 const diagnoseResult = atom<DiagnoseResult | null>(null)
@@ -225,9 +235,17 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
   const prevHasToken = read(hasToken)
   const prevLoopback = read(savedAllowInsecureLoopback)
   const prevConfigGen = read(savedConfigGen)
+  const prevPairingEpoch = read(savedPairingEpoch)
   const nextLoopback = Boolean(state.config.allowInsecureLoopback)
   const nextPort = String(state.config.localOrcaPort)
   const nextConfigGen = typeof state.configGen === 'number' ? state.configGen : prevConfigGen
+  const nextPairingEpoch =
+    typeof state.pairingEpoch === 'number' ? state.pairingEpoch : prevPairingEpoch
+  const pairingContextChanged =
+    (prevHost !== '' && state.config.relayHost !== prevHost) ||
+    (prevServerId !== '' && state.config.serverId !== prevServerId) ||
+    state.hasToken !== prevHasToken ||
+    nextPairingEpoch !== prevPairingEpoch
   const fleetContextChanged =
     (prevHost !== '' && state.config.relayHost !== prevHost) ||
     state.hasToken !== prevHasToken ||
@@ -256,6 +274,7 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
   set(savedAutoConnect, state.config.autoConnect)
   set(savedAllowInsecureLoopback, nextLoopback)
   set(savedConfigGen, nextConfigGen)
+  set(savedPairingEpoch, nextPairingEpoch)
   set(configuredLocale, state.config.locale)
 
   if (fleetContextChanged) {
@@ -274,6 +293,12 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
   if (diagnoseContextChanged) {
     invalidatePanelDiagnose()
   }
+
+  if (pairingStatusPrimed && pairingContextChanged) {
+    pairingOpSeq++
+    clearPairingView({ clearManual: true })
+  }
+  pairingStatusPrimed = true
 
   if (state.fleet != null) {
     if (!state.fleet.ok && state.fleet.stale) {
@@ -464,6 +489,8 @@ function syncFleetAutoRefresh(enabled: boolean): void {
 
 export function setup(ctx: PanelContext): () => void {
   panelSignal = ctx.signal
+  pairingOpSeq++
+  clearPairingExpiryTimer()
   clearUpdateTimers()
   set(fleetPage, 0)
   set(selectedVersion, '')
@@ -479,6 +506,7 @@ export function setup(ctx: PanelContext): () => void {
   diagnoseContextGen = 0
   settingsUserExpanded = false
   sawConnected = false
+  pairingStatusPrimed = false
   clearFleetAutoTimer()
   ctx.subscriptions.push(
     plugin.on('orcaTunnel.state', (payload) => {
@@ -494,11 +522,18 @@ export function setup(ctx: PanelContext): () => void {
       }
     })
   )
-  void refreshState().catch((err) => {
-    if (panelSignal?.aborted) return
-    set(loading, false)
-    set(notice, err instanceof Error ? err.message : String(err))
-  })
+  const restoreSeq = pairingOpSeq
+  clearPairingView({ clearManual: true })
+  void refreshState()
+    .then(() => {
+      if (panelSignal?.aborted) return
+      return restoreLatestPairing(restoreSeq)
+    })
+    .catch((err) => {
+      if (panelSignal?.aborted) return
+      set(loading, false)
+      set(notice, err instanceof Error ? err.message : String(err))
+    })
   // Restore auto-refresh timer if the switch was left on across remounts of this module
   if (read(fleetAutoRefresh)) {
     syncFleetAutoRefresh(true)
@@ -512,6 +547,8 @@ export function setup(ctx: PanelContext): () => void {
       fleetContextGen++
       diagnoseRequestSeq++
       diagnoseContextGen++
+      pairingOpSeq++
+      clearPairingExpiryTimer()
       clearFleetAutoTimer()
     }
   }
@@ -882,119 +919,303 @@ function DiagnoseCard({ locale }: { locale: Locale }) {
   )
 }
 
+function pairingRequestError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  const detail = redactSecrets(raw).replace(/\s+/g, ' ').trim()
+  return (
+    formatLocalizedError(currentLocale(), 'pairing.errRequestFailed', null, null, detail) ??
+    t(currentLocale(), 'pairing.errRequestFailed')
+  )
+}
+
+function pairingNoticeError(error: string): string {
+  return redactSecrets(error).replace(/\s+/g, ' ').trim()
+}
+
+function clearPairingExpiryTimer(): void {
+  if (pairingExpiryTimer != null) {
+    clearTimeout(pairingExpiryTimer)
+    pairingExpiryTimer = undefined
+  }
+}
+
+function armPairingExpiry(expiresAt: number | undefined, pairingUrl?: string): void {
+  clearPairingExpiryTimer()
+  if (expiresAt == null || !Number.isFinite(expiresAt)) return
+  const boundUrl = pairingUrl ?? read(pairingOutput)
+  const delay = Math.max(1, expiresAt - Date.now())
+  pairingExpiryTimer = setTimeout(() => {
+    pairingExpiryTimer = undefined
+    if (panelSignal?.aborted) return
+    if (read(pairingOutput) !== boundUrl) return
+    if (read(pairingExpiresAt) !== expiresAt) return
+    if (Date.now() < expiresAt) {
+      armPairingExpiry(expiresAt, boundUrl)
+      return
+    }
+    clearPairingView({ clearManual: true, keepBusy: read(pairingBusy) })
+    set(notice, t(currentLocale(), 'notice.pairingExpired'))
+  }, delay)
+}
+
+function clearPairingView(opts?: { clearManual?: boolean; keepBusy?: boolean }): void {
+  set(pairingOutput, '')
+  set(pairingQrRows, null)
+  set(pairingQrDim, 0)
+  set(pairingQrError, null)
+  set(pairingExpiresAt, null)
+  if (!opts?.keepBusy) set(pairingBusy, false)
+  if (opts?.clearManual) set(pairingInput, '')
+  clearPairingExpiryTimer()
+}
+
+function pairingStillCurrent(seq: number, epoch: number): boolean {
+  return !panelSignal?.aborted && seq === pairingOpSeq && epoch === read(savedPairingEpoch)
+}
+
+function beginPairingOp(): { seq: number; epoch: number } {
+  return { seq: ++pairingOpSeq, epoch: read(savedPairingEpoch) }
+}
+
+function invertQrRows(rows: QrRun[][]): QrRun[][] {
+  return rows.map((row) => row.map((run) => ({ dark: !run.dark, len: run.len })))
+}
+
 function applyPairingSuccess(
   r: {
     pairingUrl: string
     endpoint: string
-    qrAsset?: string
+    expiresAt?: number
+    qrRows?: QrRun[][]
+    qrDim?: number
     qrVersion?: number
     qrErrorCode?: MessageKey
   },
-  noticeKey: MessageKey,
+  noticeKey?: MessageKey,
   noticeParams?: Record<string, string | number>
 ): void {
-  set(pairingOutput, r.pairingUrl)
-  if (r.qrAsset) {
-    set(pairingQrAsset, r.qrAsset)
-    set(pairingQrError, null)
-    set(pairingQrRev, read(pairingQrRev) + 1)
-  } else if (r.qrErrorCode) {
-    set(pairingQrAsset, null)
-    set(pairingQrError, r.qrErrorCode)
-    set(pairingQrRev, read(pairingQrRev) + 1)
-  } else {
-    // Desktop / runtime success: clear any prior mobile QR from the panel.
-    set(pairingQrAsset, null)
-    set(pairingQrError, null)
-    set(pairingQrRev, read(pairingQrRev) + 1)
+  if (typeof r.pairingUrl !== 'string' || r.pairingUrl.length > PAIRING_URL_DISPLAY_MAX) {
+    clearPairingView({ clearManual: true })
+    set(
+      notice,
+      t(currentLocale(), 'pairing.errTooLong', {
+        length: typeof r.pairingUrl === 'string' ? r.pairingUrl.length : 0,
+        max: PAIRING_URL_DISPLAY_MAX
+      })
+    )
+    return
   }
-  set(
-    notice,
-    noticeParams ? t(currentLocale(), noticeKey, noticeParams) : t(currentLocale(), noticeKey)
+  if (typeof r.expiresAt === 'number' && r.expiresAt <= Date.now()) {
+    clearPairingView({ clearManual: true })
+    set(notice, t(currentLocale(), 'pairing.errExpired'))
+    return
+  }
+  set(pairingOutput, r.pairingUrl)
+  set(pairingExpiresAt, typeof r.expiresAt === 'number' ? r.expiresAt : null)
+  if (r.qrRows && r.qrRows.length > 0) {
+    set(pairingQrRows, r.qrRows)
+    set(pairingQrDim, r.qrDim ?? r.qrRows.length)
+    set(pairingQrError, null)
+  } else if (r.qrErrorCode) {
+    set(pairingQrRows, null)
+    set(pairingQrDim, 0)
+    set(pairingQrError, r.qrErrorCode)
+  } else {
+    set(pairingQrRows, null)
+    set(pairingQrDim, 0)
+    set(pairingQrError, null)
+  }
+  armPairingExpiry(r.expiresAt, r.pairingUrl)
+  if (noticeKey) {
+    set(
+      notice,
+      noticeParams ? t(currentLocale(), noticeKey, noticeParams) : t(currentLocale(), noticeKey)
+    )
+  }
+}
+
+async function restoreLatestPairing(seq = pairingOpSeq): Promise<void> {
+  const epoch = read(savedPairingEpoch)
+  try {
+    const latest = await plugin.request('orcaTunnel.getLatestPairing')
+    if (!pairingStillCurrent(seq, epoch)) return
+    if (!latest.ok || !latest.pairing) return
+    applyPairingSuccess(latest.pairing)
+  } catch {
+    // Missing cache or older worker: leave the empty pairing card.
+  }
+}
+
+function generatePairing(mode: 'desktop' | 'mobile'): void {
+  if (read(pairingBusy)) return
+  const op = beginPairingOp()
+  set(pairingBusy, true)
+  void plugin
+    .request('orcaTunnel.generatePairing', { platform: mode })
+    .then((r) => {
+      if (!pairingStillCurrent(op.seq, op.epoch)) return
+      if (r.ok) {
+        applyPairingSuccess(
+          r,
+          mode === 'mobile' ? 'notice.mobilePairingReady' : 'notice.desktopPairingReady'
+        )
+      } else {
+        set(notice, pairingNoticeError(r.error))
+      }
+    })
+    .catch((err) => {
+      if (!pairingStillCurrent(op.seq, op.epoch)) return
+      set(notice, pairingRequestError(err))
+    })
+    .finally(() => {
+      if (pairingStillCurrent(op.seq, op.epoch)) set(pairingBusy, false)
+    })
+}
+
+function PairingQr({ rows, dim, locale }: { rows: QrRun[][]; dim: number; locale: Locale }) {
+  const drawn = env.theme.colorScheme === 'dark' ? invertQrRows(rows) : rows
+  const nodes = countQrRunNodes(drawn)
+  if (nodes > QR_NODE_BUDGET) {
+    return (
+      <Callout tone="warning" title={t(locale, 'pairing.qrBudget')}>
+        <Text size="xs">{t(locale, 'pairing.qrBudget')}</Text>
+      </Callout>
+    )
+  }
+  const totalPx = dim * QR_MODULE_PX
+  return (
+    <Box
+      key="pairing-qr"
+      background="card"
+      shrink={false}
+      width={totalPx}
+      height={totalPx}
+      gap="none"
+    >
+      {drawn.map((row, y) => (
+        <Box key={`qr-row-${y}`} direction="row" height={QR_MODULE_PX} gap="none">
+          {row.map((run, i) =>
+            run.dark ? (
+              <Box
+                key={`qr-${y}-${i}`}
+                width={QR_MODULE_PX * run.len}
+                height={QR_MODULE_PX}
+                border="accent"
+              >
+                <Box height={2} border="accent" />
+              </Box>
+            ) : (
+              <Box
+                key={`qr-${y}-${i}`}
+                width={QR_MODULE_PX * run.len}
+                height={QR_MODULE_PX}
+              />
+            )
+          )}
+        </Box>
+      ))}
+    </Box>
   )
+}
+
+function rewriteManualPairing(): void {
+  if (read(pairingBusy)) return
+  const pairing = read(pairingInput)
+  if (pairing.length > PAIRING_URL_DISPLAY_MAX) {
+    set(
+      notice,
+      t(currentLocale(), 'pairing.errTooLong', {
+        length: pairing.length,
+        max: PAIRING_URL_DISPLAY_MAX
+      })
+    )
+    return
+  }
+  const op = beginPairingOp()
+  set(pairingBusy, true)
+  void plugin
+    .request('orcaTunnel.rewritePairing', { pairing })
+    .then((r) => {
+      if (!pairingStillCurrent(op.seq, op.epoch)) return
+      if (r.ok) {
+        applyPairingSuccess(r, 'notice.rewroteEndpoint', { endpoint: r.endpoint })
+      } else {
+        set(notice, pairingNoticeError(r.error))
+      }
+    })
+    .catch((err) => {
+      if (!pairingStillCurrent(op.seq, op.epoch)) return
+      set(notice, pairingRequestError(err))
+    })
+    .finally(() => {
+      if (pairingStillCurrent(op.seq, op.epoch)) set(pairingBusy, false)
+    })
+}
+
+function clearPairingFromPanel(): void {
+  const op = beginPairingOp()
+  set(pairingBusy, true)
+  void plugin
+    .request('orcaTunnel.clearLatestPairing')
+    .then((result) => {
+      if (!pairingStillCurrent(op.seq, op.epoch)) return
+      if (!result.ok) {
+        set(notice, pairingNoticeError(result.error))
+        return
+      }
+      clearPairingView({ clearManual: true })
+      set(notice, t(currentLocale(), 'notice.pairingCleared'))
+    })
+    .catch((err) => {
+      if (!pairingStillCurrent(op.seq, op.epoch)) return
+      set(notice, pairingRequestError(err))
+    })
+    .finally(() => {
+      if (pairingStillCurrent(op.seq, op.epoch)) set(pairingBusy, false)
+    })
 }
 
 function PairingCard({ locale }: { locale: Locale }) {
   const output = read(pairingOutput)
-  const qrAsset = read(pairingQrAsset)
+  const qrRows = read(pairingQrRows)
+  const qrDim = read(pairingQrDim)
   const qrErr = read(pairingQrError)
-  const qrRev = read(pairingQrRev)
+  const busy = read(pairingBusy)
   return (
     <Card title={t(locale, 'card.pairing.title')} description={t(locale, 'card.pairing.desc')}>
       <Stack gap="sm">
         <Row gap="xs" wrap>
-          <Button
-            size="sm"
-            onPress={() => {
-              void plugin
-                .request('orcaTunnel.generatePairing', { platform: 'desktop' })
-                .then((r) => {
-                  if (panelSignal?.aborted) return
-                  if (r.ok) applyPairingSuccess(r, 'notice.desktopPairingReady')
-                  else set(notice, r.error)
-                })
-            }}
-          >
+          <Button size="sm" disabled={busy} onPress={() => generatePairing('desktop')}>
             {t(locale, 'pairing.genDesktop')}
           </Button>
           <Button
             size="sm"
             variant="outline"
-            onPress={() => {
-              void plugin
-                .request('orcaTunnel.generatePairing', { platform: 'mobile' })
-                .then((r) => {
-                  if (panelSignal?.aborted) return
-                  if (r.ok) applyPairingSuccess(r, 'notice.mobilePairingReady')
-                  else set(notice, r.error)
-                })
-            }}
+            disabled={busy}
+            onPress={() => generatePairing('mobile')}
           >
             {t(locale, 'pairing.genMobile')}
           </Button>
+          {output ? (
+            <Button size="sm" variant="ghost" onPress={() => clearPairingFromPanel()}>
+              {t(locale, 'pairing.clear')}
+            </Button>
+          ) : null}
         </Row>
 
         {output ? (
           <Stack gap="xs">
-            <Textarea
-              label={t(locale, 'pairing.outputLabel')}
-              rows={3}
-              value={output}
-              onChange={(v) => {
-                set(pairingOutput, v)
-                void plugin.request('orcaTunnel.prepareQr', { text: v }).then((qr) => {
-                  if (panelSignal?.aborted) return
-                  if (qr.ok) {
-                    set(pairingQrAsset, qr.src)
-                    set(pairingQrError, null)
-                    set(pairingQrRev, read(pairingQrRev) + 1)
-                  } else {
-                    set(pairingQrAsset, null)
-                    set(pairingQrError, qr.errorCode)
-                  }
-                })
-              }}
-            />
-            {qrAsset ? (
+            <Text size="xs" muted>
+              {t(locale, 'pairing.outputLabel')}
+            </Text>
+            <Code block>{output}</Code>
+            {qrRows && qrDim > 0 ? (
               <Stack gap="xs">
                 <Text size="xs" muted>
                   {t(locale, 'pairing.qrLabel')}
                 </Text>
-                <Box
-                  border
-                  padding="sm"
-                  radius="md"
-                  background="card"
-                  align="center"
-                  justify="center"
-                >
-                  <Image
-                    key={qrRev}
-                    src={qrAsset}
-                    alt={t(locale, 'pairing.qrLabel')}
-                    size="full"
-                    fit="contain"
-                  />
+                <Box align="center" justify="center">
+                  <PairingQr rows={qrRows} dim={qrDim} locale={locale} />
                 </Box>
               </Stack>
             ) : qrErr ? (
@@ -1018,21 +1239,11 @@ function PairingCard({ locale }: { locale: Locale }) {
             <Textarea
               label={t(locale, 'pairing.inputLabel')}
               rows={3}
+              maxLength={PAIRING_URL_DISPLAY_MAX}
               value={read(pairingInput)}
               onChange={(v) => set(pairingInput, v)}
             />
-            <Button
-              onPress={() => {
-                void plugin
-                  .request('orcaTunnel.rewritePairing', { pairing: read(pairingInput) })
-                  .then((r) => {
-                    if (panelSignal?.aborted) return
-                    if (r.ok) {
-                      applyPairingSuccess(r, 'notice.rewroteEndpoint', { endpoint: r.endpoint })
-                    } else set(notice, r.error)
-                  })
-              }}
-            >
+            <Button disabled={busy} onPress={() => rewriteManualPairing()}>
               {t(locale, 'pairing.rewrite')}
             </Button>
           </Stack>

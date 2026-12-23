@@ -8,7 +8,7 @@ Self-hosted WebSocket tunnel/relay for [Orca](https://github.com/stablyai/orca) 
 
 - **Pure TypeScript Orca plugin** — trusted-worker panel + bridge client, no runtime `node_modules` in the plugin tree
 - **Single-process VPS relay** — `server/relay-server.mjs` multiplexes Desktop / Mobile clients onto LAN or headless nodes
-- **Mobile QR pairing** — rewrite `orca://pair?code=…` endpoints to `wss://<relayHost>/s/<serverId>` and render an in-panel QR SVG
+- **Mobile QR pairing** — rewrite `orca://pair?code=…` endpoints to `wss://<relayHost>/s/<serverId>` and render an in-panel scannable QR
 - **One-click diagnose** — checks config, `/health` (with remote vs plugin version compare), Bearer auth via `GET /api/servers`, and local Orca reachability
 - **Authenticated fleet overview** — `GET /api/servers` returns online nodes with platform / version / mode metadata
 - **Bilingual UI** — `EN` / `中文` toggle persisted in plugin config
@@ -206,7 +206,7 @@ Requires `Authorization: Bearer <ORCA_TUNNEL_TOKEN>` (constant-time SHA-256 comp
 | Bearer compare | Constant-time SHA-256 digests (`timingSafeEqual`) |
 | HTTP fetches | `redirect: 'manual'` — unexpected redirects are treated as failures |
 | Body / stream caps | Diagnose / fleet responses byte-capped; relay `ORCA_TUNNEL_MAX_PAYLOAD_BYTES` (default 16 MiB) |
-| Logs | `redactSecrets()` strips token / deviceToken / publicKeyB64 / pairing URLs |
+| Logs | `redactSecrets()` strips token / deviceToken / publicKeyB64 / pairing URLs / Bearer credentials |
 | `/health` | `{ ok, version }` only — does not enumerate bridges or server IDs |
 | Bridge auth | First-frame JSON + constant-time token compare |
 
@@ -234,7 +234,7 @@ bash -n deploy/bridge/install-bridge.sh
 bash deploy/bridge/install-bridge.sh --dry-run
 ```
 
-Do **not** commit `node_modules/`, `.orca/`, or `assets/qr-latest.svg` (local QR scratch file).
+Do **not** commit `node_modules/` or `.orca/`.
 
 ## Publish
 

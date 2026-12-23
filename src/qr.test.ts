@@ -2,10 +2,17 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { compareVersions } from './protocol.ts'
 import {
+  countQrRunNodes,
   encodeQr,
+  encodeQrRuns,
   hasFinderPatterns,
+  invertQrUnicode,
+  modulesToRuns,
+  QR_NODE_BUDGET,
+  QR_QUIET_ZONE,
   QR_SOFT_MAX_BYTES,
   readFormatBits,
+  renderQrUnicode,
   selectQrVersion
 } from './qr.ts'
 
@@ -117,6 +124,117 @@ test('QR L v28/v29 block tables encode beyond soft max when softMaxBytes raised'
     assert.ok(hasFinderPatterns(b.modules))
     assert.equal(readFormatBits(b.modules, 0), readFormatBits(b.modules, 1))
   }
+})
+
+const HALF_BLOCK_CHARSET = new Set([' ', '▀', '▄', '█'])
+
+function fakeMobilePairingUrl(length = 364): string {
+  const prefix = 'orca://pair?code='
+  return prefix + 'A'.repeat(Math.max(0, length - prefix.length))
+}
+
+test('renderQrUnicode draws a half-block matrix with a 4-module quiet zone', () => {
+  const payload = 'https://example.com/pair#demo'
+  const rendered = renderQrUnicode(payload)
+  assert.equal(rendered.ok, true)
+  if (!rendered.ok) return
+  const encoded = encodeQr(payload)
+  assert.equal(encoded.ok, true)
+  if (!encoded.ok) return
+
+  assert.equal(rendered.version, encoded.version)
+  assert.equal(rendered.size, encoded.size)
+  const dim = encoded.size + QR_QUIET_ZONE * 2
+  assert.equal(rendered.cols, dim)
+  assert.equal(rendered.rows, Math.ceil(dim / 2))
+
+  const lines = rendered.text.split('\n')
+  assert.equal(lines.length, rendered.rows)
+  for (const line of lines) {
+    assert.equal(line.length, rendered.cols)
+    for (const ch of line) assert.equal(HALF_BLOCK_CHARSET.has(ch), true)
+  }
+
+  // Quiet zone is light: first/last rows and outer columns stay spaces.
+  for (let i = 0; i < QR_QUIET_ZONE; i++) {
+    assert.equal(lines[0]![i], ' ')
+    assert.equal(lines[0]![rendered.cols - 1 - i], ' ')
+  }
+  assert.match(rendered.text, /[▀▄█]/)
+  assert.equal(rendered.text.includes('\t'), false)
+})
+
+test('renderQrUnicode fits a 364-byte mobile pairing URL within CodeView limits', () => {
+  const url = fakeMobilePairingUrl(364)
+  assert.equal(url.length, 364)
+  const rendered = renderQrUnicode(url)
+  assert.equal(rendered.ok, true)
+  if (!rendered.ok) return
+  assert.ok(rendered.version >= 1)
+  assert.ok(rendered.cols > 20)
+  assert.ok(rendered.rows > 10)
+  const utf8 = new TextEncoder().encode(rendered.text).byteLength
+  assert.ok(utf8 < 16 * 1024, `qrText utf8 ${utf8} exceeds 16KiB`)
+  assert.ok(rendered.text.length < 16 * 1024)
+})
+
+test('renderQrUnicode soft-fails empty and oversized input; invert swaps polarity', () => {
+  const empty = renderQrUnicode('')
+  assert.equal(empty.ok, false)
+  if (!empty.ok) assert.equal(empty.errorCode, 'qr.errEmpty')
+
+  const huge = renderQrUnicode('z'.repeat(QR_SOFT_MAX_BYTES + 1))
+  assert.equal(huge.ok, false)
+  if (!huge.ok) {
+    assert.equal(huge.errorCode, 'qr.errTooLarge')
+    assert.equal(huge.inputBytes, QR_SOFT_MAX_BYTES + 1)
+  }
+
+  const rendered = renderQrUnicode('invert-check')
+  assert.equal(rendered.ok, true)
+  if (!rendered.ok) return
+  const inverted = invertQrUnicode(rendered.text)
+  assert.equal(invertQrUnicode(inverted), rendered.text)
+  assert.notEqual(inverted, rendered.text)
+  const invertedOpt = renderQrUnicode('invert-check', { invert: true })
+  assert.equal(invertedOpt.ok, true)
+  if (invertedOpt.ok) assert.equal(invertedOpt.text, inverted)
+})
+
+test('encodeQrRuns defaults to ECC L and fits a 364-byte mobile pairing URL', () => {
+  const url = fakeMobilePairingUrl(364)
+  assert.equal(url.length, 364)
+  const runs = encodeQrRuns(url)
+  assert.equal(runs.ok, true)
+  if (!runs.ok) return
+  assert.equal(runs.ecc, 'L')
+  assert.equal(runs.quiet, QR_QUIET_ZONE)
+  assert.equal(runs.dim, runs.size + QR_QUIET_ZONE * 2)
+  assert.equal(runs.rows.length, runs.dim)
+  let covered = 0
+  for (const row of runs.rows) {
+    const width = row.reduce((sum, run) => sum + run.len, 0)
+    assert.equal(width, runs.dim)
+    covered += row.length
+  }
+  assert.ok(covered > 0)
+  assert.equal(runs.nodeCount, countQrRunNodes(runs.rows))
+  assert.ok(runs.nodeCount <= QR_NODE_BUDGET, `nodeCount ${runs.nodeCount} exceeds budget`)
+  const encoded = encodeQr(url, { ecc: 'L' })
+  assert.equal(encoded.ok, true)
+  if (!encoded.ok) return
+  const inverted = modulesToRuns(encoded.modules, { invert: true })
+  assert.equal(inverted.length, runs.dim)
+  assert.ok(countQrRunNodes(inverted) <= QR_NODE_BUDGET)
+})
+
+test('encodeQrRuns soft-fails empty and oversized input', () => {
+  const empty = encodeQrRuns('')
+  assert.equal(empty.ok, false)
+  if (!empty.ok) assert.equal(empty.errorCode, 'qr.errEmpty')
+  const huge = encodeQrRuns('z'.repeat(QR_SOFT_MAX_BYTES + 1))
+  assert.equal(huge.ok, false)
+  if (!huge.ok) assert.equal(huge.errorCode, 'qr.errTooLarge')
 })
 
 test('R2 SemVer: reject empty ids / leading-zero prerelease; BigInt core compare', () => {

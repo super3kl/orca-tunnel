@@ -2,10 +2,9 @@
  * Orca trusted-worker entry: secrets, storage, settings, status bar, commands, RPCs.
  */
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { hostname } from 'node:os'
-import { dirname, join, resolve as resolvePath, sep as pathSep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { accessSync, constants, statSync } from 'node:fs'
+import { homedir, hostname, platform } from 'node:os'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { BridgeClient } from './bridge-client.ts'
@@ -44,221 +43,197 @@ import {
   type FleetResult,
   type FleetServerNode,
   type FleetSnapshot,
+  type LatestPairingSnapshot,
+  PAIRING_URL_DISPLAY_MAX,
+  type PairingMode,
+  type PairingResult,
+  type PrepareQrResult,
   type RelayConfig,
   type UpdateView
 } from './protocol.ts'
-import { encodeQr } from './qr.ts'
+import { encodeQrRuns, QR_NODE_BUDGET } from './qr.ts'
 import {
   checkForUpdates, nextCheckAt, restoreUpdates, UPDATE_TTL, updateView, type UpdateStore
 } from './update-checker.ts'
 import { validateServerId, validateToken } from './wire.mjs'
 
-const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
-const QR_ASSET_REL = 'assets/qr-latest.svg'
-const QR_ASSET_ABS = join(PLUGIN_ROOT, QR_ASSET_REL)
-let qrWriteGen = 0
-let qrOpChain: Promise<unknown> = Promise.resolve()
-let qrSeq = 0
+const PAIRING_CACHE_TTL_MS = 5 * 60 * 1000
+let pairingGen = 0
+let pairingEpoch = 0
+let latestPairing: LatestPairingSnapshot | null = null
+let pairingExpiryTimer: ReturnType<typeof setTimeout> | undefined
 
-function beginQrRequest(): { gen: number; activation: number } {
-  const gen = ++qrWriteGen
-  return { gen, activation: activationGen }
+function beginPairingRequest(): {
+  gen: number
+  epoch: number
+  activation: number
+  relayHost: string
+  serverId: string
+  token: string
+} {
+  const gen = ++pairingGen
+  return {
+    gen,
+    epoch: pairingEpoch,
+    activation: activationGen,
+    relayHost: config.relayHost,
+    serverId: config.serverId,
+    token
+  }
 }
 
-function isQrRequestCurrent(gen: number, activation: number): boolean {
-  return !disposed && gen === qrWriteGen && activation === activationGen
-}
-
-function enqueueQrOp<T>(op: () => Promise<T>): Promise<T> {
-  const run = qrOpChain.then(op, op)
-  qrOpChain = run.then(
-    () => undefined,
-    () => undefined
+function isPairingRequestCurrent(req: {
+  gen: number
+  epoch: number
+  activation: number
+  relayHost: string
+  serverId: string
+  token: string
+}): boolean {
+  return (
+    !disposed &&
+    req.gen === pairingGen &&
+    req.epoch === pairingEpoch &&
+    req.activation === activationGen &&
+    req.relayHost === config.relayHost &&
+    req.serverId === config.serverId &&
+    req.token === token
   )
-  return run
 }
 
-function assertSafeQrDir(fs: typeof import('node:fs'), dir: string): void {
-  // Refuse symlink assets dir and symlink ancestors within PLUGIN_ROOT only.
-  // Do not walk above the plugin root (macOS /tmp → /private/tmp is a symlink).
-  const root = resolvePath(PLUGIN_ROOT)
-  let cur = resolvePath(dir)
-  for (;;) {
-    if (cur !== root && !cur.startsWith(root + pathSep)) return
-    let st: import('node:fs').Stats
-    try {
-      st = fs.lstatSync(cur)
-    } catch (err) {
-      const code = err && typeof err === 'object' && 'code' in err ? (err as { code?: string }).code : ''
-      if (code === 'ENOENT') {
-        const parent = dirname(cur)
-        if (parent === cur || cur === root) return
-        cur = parent
-        continue
-      }
-      throw err
-    }
-    if (st.isSymbolicLink()) {
-      const e = new Error('QR assets path must not be a symlink') as Error & { code?: string }
-      e.code = 'ELOOP'
-      throw e
-    }
-    if (cur === root) return
-    const parent = dirname(cur)
-    if (parent === cur) return
-    cur = parent
+function pairingCacheTtlMs(): number {
+  const override = workerOptions.pairingCacheTtlMs
+  return typeof override === 'number' && Number.isFinite(override) && override > 0
+    ? override
+    : PAIRING_CACHE_TTL_MS
+}
+
+function clearPairingExpiryTimer(): void {
+  if (pairingExpiryTimer != null) {
+    clearTimeout(pairingExpiryTimer)
+    pairingExpiryTimer = undefined
   }
 }
 
-async function clearQrAssetLocked(
-  gen: number,
-  activation: number,
-  opts?: { force?: boolean }
-): Promise<void> {
-  if (!opts?.force && !isQrRequestCurrent(gen, activation)) return
-  const fs = await import('node:fs')
-  if (!opts?.force && !isQrRequestCurrent(gen, activation)) return
-  try {
-    assertSafeQrDir(fs, dirname(QR_ASSET_ABS))
-  } catch {
-    return
-  }
-  try {
-    const st = fs.lstatSync(QR_ASSET_ABS)
-    if (st.isSymbolicLink()) {
-      // Replace a destination symlink by unlinking the link itself only.
-      fs.unlinkSync(QR_ASSET_ABS)
-      return
+function armPairingExpiryTimer(): void {
+  clearPairingExpiryTimer()
+  if (!latestPairing) return
+  const delay = Math.max(1, latestPairing.expiresAt - Date.now())
+  pairingExpiryTimer = setTimeout(() => {
+    pairingExpiryTimer = undefined
+    if (latestPairing && Date.now() >= latestPairing.expiresAt) {
+      latestPairing = null
     }
-  } catch {
-    // absent
-    return
+  }, delay)
+  pairingExpiryTimer.unref?.()
+}
+
+function clearLatestPairingCache(): void {
+  latestPairing = null
+  clearPairingExpiryTimer()
+}
+
+function cancelPairingRequests(): void {
+  pairingGen++
+  clearLatestPairingCache()
+}
+
+function invalidatePairingContext(): void {
+  pairingEpoch++
+  cancelPairingRequests()
+}
+
+function snapshotLatestPairing(): LatestPairingSnapshot | null {
+  if (!latestPairing) return null
+  if (Date.now() >= latestPairing.expiresAt) {
+    latestPairing = null
+    clearPairingExpiryTimer()
+    return null
   }
-  if (!opts?.force && !isQrRequestCurrent(gen, activation)) return
-  try {
-    fs.unlinkSync(QR_ASSET_ABS)
-  } catch {
-    // absent is fine
+  return { ...latestPairing }
+}
+
+function rememberLatestPairing(snapshot: LatestPairingSnapshot): void {
+  latestPairing = { ...snapshot }
+  armPairingExpiryTimer()
+}
+
+function pairingUrlTooLong(url: string): boolean {
+  return url.length > PAIRING_URL_DISPLAY_MAX
+}
+
+function prepareQrMemory(text: string): PrepareQrResult {
+  const qr = encodeQrRuns(typeof text === 'string' ? text : '', { ecc: 'L' })
+  if (!qr.ok) {
+    return {
+      ok: false,
+      errorCode: qr.errorCode,
+      maxBytes: qr.maxBytes,
+      inputBytes: qr.inputBytes
+    }
+  }
+  if (qr.nodeCount > QR_NODE_BUDGET) {
+    return { ok: false, errorCode: 'pairing.qrBudget', maxBytes: QR_NODE_BUDGET, inputBytes: qr.nodeCount }
+  }
+  return {
+    ok: true,
+    qrRows: qr.rows,
+    dim: qr.dim,
+    version: qr.version,
+    size: qr.size,
+    nodeCount: qr.nodeCount
   }
 }
 
-async function clearQrAsset(): Promise<void> {
-  const { gen, activation } = beginQrRequest()
-  await enqueueQrOp(() => clearQrAssetLocked(gen, activation))
-}
-
-/**
- * Secure QR asset write: 0700 dir (non-symlink), exclusive temp (0600, wx),
- * atomic rename over target (no pre-unlink). Soft-fails on write errors.
- */
-async function prepareQrAsset(
-  text: string,
-  opts?: { write?: boolean; gen?: number; activation?: number }
-): Promise<import('./protocol.ts').PrepareQrResult> {
-  const captured =
-    opts?.gen != null && opts?.activation != null
-      ? { gen: opts.gen, activation: opts.activation }
-      : beginQrRequest()
-  const { gen, activation } = captured
-
-  return enqueueQrOp(async () => {
-    const encoded = encodeQr(typeof text === 'string' ? text : '')
-    if (!isQrRequestCurrent(gen, activation)) {
-      return { ok: false, errorCode: 'qr.errEmpty' as const }
-    }
-    if (!encoded.ok) {
-      await clearQrAssetLocked(gen, activation)
-      return {
-        ok: false,
-        errorCode: encoded.errorCode,
-        maxBytes: encoded.maxBytes,
-        inputBytes: encoded.inputBytes
-      }
-    }
-    if (opts?.write === false) {
-      await clearQrAssetLocked(gen, activation)
-      return {
+function attachMobileQr(
+  pairingUrl: string,
+  endpoint: string,
+  mode: PairingMode
+): Extract<PairingResult, { ok: true }> {
+  const qr = prepareQrMemory(pairingUrl)
+  const now = Date.now()
+  const expiresAt = now + pairingCacheTtlMs()
+  const result: Extract<PairingResult, { ok: true }> = qr.ok
+    ? {
         ok: true,
-        src: QR_ASSET_REL,
-        version: encoded.version,
-        size: encoded.size
+        pairingUrl,
+        endpoint,
+        expiresAt,
+        qrRows: qr.qrRows,
+        qrDim: qr.dim,
+        qrVersion: qr.version
       }
-    }
-
-    const fs = await import('node:fs')
-    const path = await import('node:path')
-    if (!isQrRequestCurrent(gen, activation)) {
-      return { ok: false, errorCode: 'qr.errEmpty' as const }
-    }
-    const dir = path.dirname(QR_ASSET_ABS)
-    let tmp: string | null = null
-    try {
-      assertSafeQrDir(fs, dir)
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-      assertSafeQrDir(fs, dir)
-      try {
-        fs.chmodSync(dir, 0o700)
-      } catch {
-        // ignore chmod failures on existing dirs we own
-      }
-      if (!isQrRequestCurrent(gen, activation)) {
-        return { ok: false, errorCode: 'qr.errEmpty' as const }
-      }
-      tmp = path.join(dir, `.qr-${process.pid}-${++qrSeq}-${randomUUID()}.svg.tmp`)
-      const fd = fs.openSync(tmp, 'wx', 0o600)
-      try {
-        fs.writeFileSync(fd, encoded.svg, 'utf8')
-      } finally {
-        fs.closeSync(fd)
-      }
-      if (!isQrRequestCurrent(gen, activation)) {
-        try {
-          fs.unlinkSync(tmp)
-        } catch {
-          // ignore
-        }
-        return { ok: false, errorCode: 'qr.errEmpty' as const }
-      }
-      // Atomic replace: rename over destination without unlinking first.
-      const fsp = await import('node:fs/promises')
-      if (!isQrRequestCurrent(gen, activation)) {
-        try {
-          fs.unlinkSync(tmp)
-        } catch {
-          // ignore
-        }
-        return { ok: false, errorCode: 'qr.errEmpty' as const }
-      }
-      await fsp.rename(tmp, QR_ASSET_ABS)
-      tmp = null
-      try {
-        fs.chmodSync(QR_ASSET_ABS, 0o600)
-      } catch {
-        // ignore
-      }
-      if (!isQrRequestCurrent(gen, activation)) {
-        // Superseded after rename: do not unlink the newer target; just fail.
-        return { ok: false, errorCode: 'qr.errEmpty' as const }
-      }
-      return {
+    : {
         ok: true,
-        src: QR_ASSET_REL,
-        version: encoded.version,
-        size: encoded.size
+        pairingUrl,
+        endpoint,
+        expiresAt,
+        qrErrorCode: qr.errorCode
       }
-    } catch {
-      if (tmp) {
-        try {
-          fs.unlinkSync(tmp)
-        } catch {
-          // ignore
-        }
-      }
-      // Drop any prior credential so a soft-failed rewrite cannot leave stale QR on disk.
-      await clearQrAssetLocked(gen, activation)
-      return { ok: false, errorCode: 'qr.errEmpty' as const }
-    }
+  rememberLatestPairing({
+    mode,
+    pairingUrl,
+    endpoint,
+    ...(qr.ok
+      ? { qrRows: qr.qrRows, qrDim: qr.dim, qrVersion: qr.version }
+      : { qrErrorCode: qr.errorCode }),
+    createdAt: now,
+    expiresAt
   })
+  return result
+}
+
+function rememberDesktopPairing(pairingUrl: string, endpoint: string): Extract<PairingResult, { ok: true }> {
+  const now = Date.now()
+  const expiresAt = now + pairingCacheTtlMs()
+  rememberLatestPairing({
+    mode: 'desktop',
+    pairingUrl,
+    endpoint,
+    createdAt: now,
+    expiresAt
+  })
+  return { ok: true, pairingUrl, endpoint, expiresAt }
 }
 
 const execFileAsync = promisify(execFile)
@@ -282,6 +257,8 @@ export type WorkerOptions = {
   fleetTimeoutMs?: number
   /** Override for system locale auto-detection (unit tests). */
   systemLocale?: string
+  /** Override in-memory pairing cache TTL in ms (unit tests). */
+  pairingCacheTtlMs?: number
 }
 
 let orcaRef: OrcaWorkerApi | null = null
@@ -348,12 +325,13 @@ function diagnoseConfigSnapshot(): {
 export function setWorkerOptions(options: WorkerOptions = {}): void {
   workerOptions = options
   cachedPluginKey = null
+  invalidatePairingContext()
 }
 
 function withFleet(state: BridgeState): BridgeState {
   const locale = activeLocale(state.config)
   return localizeBridgeState(
-    { ...state, fleet: lastFleet, configGen: diagnoseConfigGen },
+    { ...state, fleet: lastFleet, configGen: diagnoseConfigGen, pairingEpoch },
     locale
   )
 }
@@ -467,6 +445,7 @@ function currentState(): BridgeState {
     config: { ...config },
     hasToken: token.length > 0,
     configGen: diagnoseConfigGen,
+    pairingEpoch,
     latencyMs: null,
     connectedAt: null,
     activeSessions: 0,
@@ -1294,12 +1273,108 @@ export function orcaPairArgs(platform: 'desktop' | 'mobile'): string[] {
   return platform === 'mobile' ? ['pair', '--mobile', '--json'] : ['pair', '--json']
 }
 
+function executableNames(): string[] {
+  // Never hand .cmd/.bat to execFile({ shell: false }): Node 22+/24 rejects them with EINVAL.
+  return platform() === 'win32' ? ['orca.exe'] : ['orca']
+}
+
+function isCmdShim(candidate: string): boolean {
+  return /\.(cmd|bat)$/i.test(candidate)
+}
+
+/** Absolute, regular, executable file. Rejects directories, relative paths, and Windows shims. */
+export function isTrustedOrcaCliPath(
+  candidate: string,
+  plat: NodeJS.Platform = platform()
+): boolean {
+  if (typeof candidate !== 'string' || !candidate.trim()) return false
+  if (!isAbsolute(candidate)) return false
+  if (isCmdShim(candidate)) return false
+  if (plat === 'win32' && !/\.exe$/i.test(candidate)) return false
+  try {
+    const st = statSync(candidate)
+    if (!st.isFile()) return false
+    if (plat !== 'win32') accessSync(candidate, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function firstTrusted(paths: readonly string[]): string | null {
+  for (const candidate of paths) {
+    if (!candidate) continue
+    if (isTrustedOrcaCliPath(candidate)) return candidate
+  }
+  return null
+}
+
+function searchPathForOrca(pathValue: string | undefined): string | null {
+  if (!pathValue) return null
+  const names = executableNames()
+  const hits: string[] = []
+  for (const dir of pathValue.split(delimiter)) {
+    if (!dir) continue
+    for (const name of names) hits.push(join(dir, name))
+  }
+  return firstTrusted(hits)
+}
+
+function macCliFallbacks(): string[] {
+  const home = homedir()
+  const out = [
+    '/opt/homebrew/bin/orca',
+    '/usr/local/bin/orca',
+    join(home, 'Library/Application Support/orca/cli/bin/orca')
+  ]
+  const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+  if (typeof resources === 'string' && resources) {
+    out.push(join(resources, 'bin/orca'))
+  }
+  return out
+}
+
+/**
+ * Resolve the Orca CLI: `ORCA_CLI_COMMAND` first, then PATH (`orca` / `orca.exe`),
+ * then common macOS/Windows install locations. Never uses a shell and never
+ * execFile's `.cmd` / `.bat` shims.
+ */
+export function resolveOrcaCliCommand(env: NodeJS.ProcessEnv = process.env): string {
+  const override = typeof env.ORCA_CLI_COMMAND === 'string' ? env.ORCA_CLI_COMMAND.trim() : ''
+  if (override) {
+    if (!isTrustedOrcaCliPath(override)) {
+      throw new Error('ORCA_CLI_COMMAND is not a trusted executable')
+    }
+    return override
+  }
+
+  const fromPath = searchPathForOrca(env.PATH ?? env.Path)
+  if (fromPath) return fromPath
+
+  if (platform() === 'darwin') {
+    const fallback = firstTrusted(macCliFallbacks())
+    if (fallback) return fallback
+  }
+  if (platform() === 'win32') {
+    const home = homedir()
+    const winPaths: string[] = []
+    const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+    if (typeof resources === 'string' && resources) {
+      winPaths.push(join(resources, 'bin/orca.exe'))
+    }
+    winPaths.push(join(home, 'AppData/Local/orca/cli/bin/orca.exe'))
+    const winHit = firstTrusted(winPaths)
+    if (winHit) return winHit
+  }
+  throw new Error('orca CLI executable was not found')
+}
+
 /** Run `orca` with argv; returns stdout even when the CLI exits non-zero with JSON on stdout. */
 export async function runOrcaCli(
   args: readonly string[],
   opts?: { timeout?: number; maxBuffer?: number }
 ): Promise<{ stdout: string; stderr: string }> {
-  const cli = process.env.ORCA_CLI_COMMAND || 'orca'
+  const cli = resolveOrcaCliCommand()
   try {
     const { stdout, stderr } = await execFileAsync(cli, [...args], {
       encoding: 'utf8',
@@ -1636,6 +1711,9 @@ export default async function activate(
     ) {
       invalidateFleetState()
     }
+    if (config.relayHost !== prev.relayHost || config.serverId !== prev.serverId) {
+      invalidatePairingContext()
+    }
     await persistConfig(orca)
     ensureBridge().updateConfig(config)
     return publish(currentState())
@@ -1651,6 +1729,7 @@ export default async function activate(
     }
     token = next
     invalidateFleetState()
+    invalidatePairingContext()
     await orca.secrets.set(SECRET_KEYS.token, token)
     ensureBridge().setToken(token)
     return publish(currentState())
@@ -1659,8 +1738,7 @@ export default async function activate(
   orca.panels.handle('orcaTunnel.clearToken', async () => {
     token = ''
     invalidateFleetState()
-    qrWriteGen++
-    await clearQrAsset()
+    invalidatePairingContext()
     await orca.secrets.delete(SECRET_KEYS.token)
     ensureBridge().setToken('')
     return publish(currentState())
@@ -1690,7 +1768,7 @@ export default async function activate(
 
   orca.panels.handle('orcaTunnel.generatePairing', async (input) => {
     const locale = activeLocale()
-    const platform = input?.platform === 'mobile' ? 'mobile' : 'desktop'
+    const mode: PairingMode = input?.platform === 'mobile' ? 'mobile' : 'desktop'
     if (!config.relayHost || !config.serverId) {
       return {
         ok: false as const,
@@ -1698,19 +1776,18 @@ export default async function activate(
         errorCode: 'worker.configureFirst' as const
       }
     }
-    const req = beginQrRequest()
+    const req = beginPairingRequest()
     try {
-      const pairingUrl = await runOrcaPair(platform)
-      if (!isQrRequestCurrent(req.gen, req.activation)) {
+      const pairingUrl = await runOrcaPair(mode)
+      if (!isPairingRequestCurrent(req)) {
         return {
           ok: false as const,
           error: t(locale, 'pairing.errCliFailed'),
           errorCode: 'pairing.errCliFailed' as const
         }
       }
-      const rewritten = rewritePairingEndpoint(pairingUrl, config.relayHost, config.serverId)
+      const rewritten = rewritePairingEndpoint(pairingUrl, req.relayHost, req.serverId)
       if (!rewritten.ok) {
-        await prepareQrAsset('', { write: false, gen: req.gen, activation: req.activation })
         return {
           ok: false as const,
           error:
@@ -1726,36 +1803,43 @@ export default async function activate(
           ...(rewritten.errorDetail ? { errorDetail: rewritten.errorDetail } : {})
         }
       }
-      // Mobile pairing writes a QR asset; desktop clears any prior credential file.
-      const qr = await prepareQrAsset(rewritten.pairingUrl, {
-        write: platform === 'mobile',
-        gen: req.gen,
-        activation: req.activation
-      })
-      if (platform !== 'mobile') {
+      if (!isPairingRequestCurrent(req)) {
         return {
-          ok: true as const,
-          pairingUrl: rewritten.pairingUrl,
-          endpoint: rewritten.endpoint
+          ok: false as const,
+          error: t(locale, 'pairing.errCliFailed'),
+          errorCode: 'pairing.errCliFailed' as const
         }
       }
-      if (qr.ok) {
+      if (pairingUrlTooLong(rewritten.pairingUrl)) {
         return {
-          ok: true as const,
-          pairingUrl: rewritten.pairingUrl,
-          endpoint: rewritten.endpoint,
-          qrAsset: qr.src,
-          qrVersion: qr.version
+          ok: false as const,
+          error: t(locale, 'pairing.errTooLong', {
+            length: rewritten.pairingUrl.length,
+            max: PAIRING_URL_DISPLAY_MAX
+          }),
+          errorCode: 'pairing.errTooLong' as const,
+          errorParams: { length: rewritten.pairingUrl.length, max: PAIRING_URL_DISPLAY_MAX }
         }
       }
-      return {
-        ok: true as const,
-        pairingUrl: rewritten.pairingUrl,
-        endpoint: rewritten.endpoint,
-        qrErrorCode: qr.errorCode
+      if (!isPairingRequestCurrent(req)) {
+        return {
+          ok: false as const,
+          error: t(locale, 'pairing.errCliFailed'),
+          errorCode: 'pairing.errCliFailed' as const
+        }
       }
+      if (mode === 'mobile') {
+        return attachMobileQr(rewritten.pairingUrl, rewritten.endpoint, 'mobile')
+      }
+      return rememberDesktopPairing(rewritten.pairingUrl, rewritten.endpoint)
     } catch (err) {
-      await prepareQrAsset('', { write: false, gen: req.gen, activation: req.activation })
+      if (!isPairingRequestCurrent(req)) {
+        return {
+          ok: false as const,
+          error: t(locale, 'pairing.errCliFailed'),
+          errorCode: 'pairing.errCliFailed' as const
+        }
+      }
       const detail = redactSecrets(err instanceof Error ? err.message : String(err), [token])
         .replace(/\s+/g, ' ')
         .trim()
@@ -1779,10 +1863,21 @@ export default async function activate(
         errorCode: 'worker.configureFirst' as const
       }
     }
-    const req = beginQrRequest()
-    const rewritten = rewritePairingEndpoint(pairing, config.relayHost, config.serverId)
+    if (typeof pairing !== 'string' || pairing.length > PAIRING_URL_DISPLAY_MAX) {
+      const length = typeof pairing === 'string' ? pairing.length : 0
+      return {
+        ok: false as const,
+        error: t(locale, 'pairing.errTooLong', {
+          length,
+          max: PAIRING_URL_DISPLAY_MAX
+        }),
+        errorCode: 'pairing.errTooLong' as const,
+        errorParams: { length, max: PAIRING_URL_DISPLAY_MAX }
+      }
+    }
+    const req = beginPairingRequest()
+    const rewritten = rewritePairingEndpoint(pairing, req.relayHost, req.serverId)
     if (!rewritten.ok) {
-      await prepareQrAsset('', { write: false, gen: req.gen, activation: req.activation })
       return {
         ok: false as const,
         error:
@@ -1798,35 +1893,39 @@ export default async function activate(
         ...(rewritten.errorDetail ? { errorDetail: rewritten.errorDetail } : {})
       }
     }
-    // Only mobile scope writes QR; runtime/desktop clears any prior asset.
+    if (!isPairingRequestCurrent(req)) {
+      return {
+        ok: false as const,
+        error: t(locale, 'pairing.errCliFailed'),
+        errorCode: 'pairing.errCliFailed' as const
+      }
+    }
+    if (pairingUrlTooLong(rewritten.pairingUrl) || pairing.length > PAIRING_URL_DISPLAY_MAX) {
+      return {
+        ok: false as const,
+        error: t(locale, 'pairing.errTooLong', {
+          length: Math.max(rewritten.pairingUrl.length, pairing.length),
+          max: PAIRING_URL_DISPLAY_MAX
+        }),
+        errorCode: 'pairing.errTooLong' as const,
+        errorParams: {
+          length: Math.max(rewritten.pairingUrl.length, pairing.length),
+          max: PAIRING_URL_DISPLAY_MAX
+        }
+      }
+    }
+    if (!isPairingRequestCurrent(req)) {
+      return {
+        ok: false as const,
+        error: t(locale, 'pairing.errCliFailed'),
+        errorCode: 'pairing.errCliFailed' as const
+      }
+    }
     const writeQr = rewritten.payload.scope !== 'runtime'
-    const qr = await prepareQrAsset(rewritten.pairingUrl, {
-      write: writeQr,
-      gen: req.gen,
-      activation: req.activation
-    })
     if (!writeQr) {
-      return {
-        ok: true as const,
-        pairingUrl: rewritten.pairingUrl,
-        endpoint: rewritten.endpoint
-      }
+      return rememberDesktopPairing(rewritten.pairingUrl, rewritten.endpoint)
     }
-    if (qr.ok) {
-      return {
-        ok: true as const,
-        pairingUrl: rewritten.pairingUrl,
-        endpoint: rewritten.endpoint,
-        qrAsset: qr.src,
-        qrVersion: qr.version
-      }
-    }
-    return {
-      ok: true as const,
-      pairingUrl: rewritten.pairingUrl,
-      endpoint: rewritten.endpoint,
-      qrErrorCode: qr.errorCode
-    }
+    return attachMobileQr(rewritten.pairingUrl, rewritten.endpoint, 'mobile')
   })
 
   orca.panels.handle('orcaTunnel.clearLogs', async () => {
@@ -1839,13 +1938,21 @@ export default async function activate(
   orca.panels.handle('orcaTunnel.diagnose', async () => runDiagnose(gen))
 
   orca.panels.handle('orcaTunnel.prepareQr', async (input) => {
-    const req = beginQrRequest()
     const text = typeof input?.text === 'string' ? input.text : ''
-    return prepareQrAsset(text, {
-      write: text.length > 0,
-      gen: req.gen,
-      activation: req.activation
-    })
+    if (text.length > PAIRING_URL_DISPLAY_MAX) {
+      return { ok: false as const, errorCode: 'pairing.errTooLong' as const }
+    }
+    return prepareQrMemory(text)
+  })
+
+  orca.panels.handle('orcaTunnel.getLatestPairing', async () => {
+    return { ok: true as const, pairing: snapshotLatestPairing() }
+  })
+
+  orca.panels.handle('orcaTunnel.clearLatestPairing', async () => {
+    // Cancel in-flight pair requests without bumping the panel-visible pairingEpoch.
+    cancelPairingRequests()
+    return { ok: true as const, pairing: null }
   })
 
   // Fenced autoConnect: deactivate during activation must not spawn a bridge afterwards.
@@ -1874,15 +1981,11 @@ export function deactivate(): Promise<void> {
 }
 
 async function stopWorker(): Promise<void> {
-  const req = beginQrRequest()
+  invalidatePairingContext()
   const pendingWrites = updates?.stop()
   updates = null
   invalidateFleetState()
   try {
-    // Drain in-flight QR ops, then force-delete any credential file.
-    await enqueueQrOp(async () => {
-      await clearQrAssetLocked(req.gen, req.activation, { force: true })
-    })
     if (bridge) {
       await bridge.dispose()
       bridge = null

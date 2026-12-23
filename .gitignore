@@ -11,6 +11,7 @@
 *.pfx
 *.tsbuildinfo
 assets/qr-latest.svg
+assets/.qr-*.svg.tmp
 node_modules/
 secrets/
 server/node_modules/
