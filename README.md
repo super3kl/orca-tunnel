@@ -15,13 +15,11 @@ Self-hosted WebSocket tunnel/relay for [Orca](https://github.com/stablyai/orca) 
 - **Headless Linux bridge** — `deploy/bridge/install-bridge.sh` + `bridge-daemon.mjs` for nodes without the Orca desktop app
 - **One-command VPS upgrade** — `install-vps.sh --upgrade` preserves `/etc/orca-tunnel/orca-tunnel.env`, refreshes code, restarts the unit, and probes `/health`
 
-## What's new in v0.3.2
+## What's new in v0.3.3
 
-- **Update checks** — Use **Updates → Check for updates** anytime. **Automatically check for updates** is off by default in **Relay settings**. When enabled, the plugin checks public GitHub Releases and Tags every 24 hours without sending your configuration or tokens. If no fresh GitHub data is available, the highest version in a recent Fleet snapshot is shown for reference only.
-- **Version selection** — Open **Versions and instructions** to read a release summary, ignore a newer version or restore reminders. Fleet shows upgrade steps for each node’s platform and installation mode. The panel never runs upgrade commands on your machines.
-- **Headless macOS bridge** — `deploy/bridge/upgrade-macos-bridge.sh` only upgrades **v0.3.0 → v0.3.1**. It verifies local files by hash without downloading packages and supports backups and rollback. Live health checks still require HTTPS/WSS access to the relay. On a healthy v0.3.1 bridge, reruns keep the existing program and configuration and skip the restart by default.
-  - Install Node 24 under `~/.nvm`. From a trusted checkout containing the script and the v0.3.1 tag, preview with `bash deploy/bridge/upgrade-macos-bridge.sh --git-repo . --git-ref v0.3.1 --dry-run`.
-  - Verify independent SSH access before applying. The script requires a local SSH listener on `127.0.0.1:22` for non-dry runs. Console access cannot bypass this check.
+- **In-panel mobile pairing QR** — Generate or rewrite a mobile pairing link and the panel draws a scannable Box run-length QR with a seamless four-module quiet zone. The plugin tree is not written; the latest pairing stays in worker memory with a short TTL and can be restored within the TTL after a remount until it expires or the relay, server, or token changes.
+- **Small-MTU TLS handshake** — Headless bridges default `ORCA_TUNNEL_TLS_ECDH_CURVE=auto`. After two consecutive TLS handshake timeouts, it retries with classic curves to shrink the ClientHello and work around a potential PMTU blackhole. TLS version and certificate checks stay unchanged. Desktop Diagnose still shows the MSS / PMTU checklist after consecutive pre-open timeouts.
+- **Relay dual-stack MSS clamp baseline** — Public `:443` ops notes and `deploy/vps/mss-clamp.example.sh` document IPv4/IPv6 SYN MSS clamping plus TCP MTU probing. This is complementary to the application-side curve fallback and does not change the locked macOS `v0.3.0 → v0.3.1` upgrader.
 
 ## Architecture
 
@@ -97,7 +95,7 @@ orca plugin update super3kl.orca-tunnel
 # `orca plugin update --all` refreshes every installed plugin (not just this one).
 ```
 
-In the **Orca Tunnel** panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the Bearer token, then **Connect**. Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link into rewrite pairing. Toggle **EN / 中文** anytime; run **Diagnose** to compare remote `/health` version against the plugin (`0.3.2`) and verify `GET /api/servers` auth.
+In the **Orca Tunnel** panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the Bearer token, then **Connect**. Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link into rewrite pairing. Toggle **EN / 中文** anytime; run **Diagnose** to compare remote `/health` version against the plugin (`0.3.3`) and verify `GET /api/servers` auth.
 
 Local development load (interactive approval):
 
@@ -189,7 +187,7 @@ Requires `Authorization: Bearer <ORCA_TUNNEL_TOKEN>` (constant-time SHA-256 comp
       "connectedAt": 0,
       "lastSeenAt": 0,
       "activeSessions": 0,
-      "meta": { "platform": "darwin", "version": "0.3.2", "mode": "plugin" }
+      "meta": { "platform": "darwin", "version": "0.3.3", "mode": "plugin" }
     }
   ]
 }

@@ -2213,7 +2213,7 @@ test('updates are opt-in; Fleet refreshes are local to this relay and never chec
 })
 
 test('single-flight manual checks and isolated preferences survive reload, restore and newer releases', async () => {
-  let version = '0.3.3'
+  let version = '0.3.4'
   const calls: string[] = []
   const fetchImpl: typeof fetch = async (url, init) => {
     calls.push(JSON.stringify([url, init]))
@@ -2233,7 +2233,7 @@ test('single-flight manual checks and isolated preferences survive reload, resto
     for (const value of [TOKEN, SERVER_ID, 'localhost', 'Authorization', 'Bearer', 'pairing']) {
       assert.ok(calls.every(call => !call.includes(value)))
     }
-    for (const ignoredVersion of ['0.3.0', '0.3.1', '0.3.2', '0.3.99', 'v0.3.3', '0.3.3;id']) {
+    for (const ignoredVersion of ['0.3.0', '0.3.1', '0.3.2', '0.3.3', '0.3.99', 'v0.3.4', '0.3.4;id']) {
       assert.equal((await worker.request('orcaTunnel.setUpdatePrefs', { ignoredVersion })).ignoredVersion, null)
     }
     await worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: true, ignoredVersion: version })

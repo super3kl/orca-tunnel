@@ -36,7 +36,7 @@ export type RelayConfig = {
   locale?: Locale
 }
 
-export const PLUGIN_VERSION = '0.3.2'
+export const PLUGIN_VERSION = '0.3.3'
 
 export type UpdatePrefs = { checkUpdates: boolean; ignoredVersion: string | null }
 
