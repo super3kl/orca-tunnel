@@ -30,10 +30,13 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as main from './worker.ts'
 import {
+  isTrustedOrcaCliPath,
   orcaPairArgs,
+  resolveOrcaCliCommand,
   setWorkerOptions,
   deactivate as workerDeactivate
 } from './worker.ts'
+import os from 'node:os'
 
 const TOKEN = 'e2e-token-abcdef0123456789'
 const SERVER_ID = 'e2e-machine'
@@ -164,6 +167,10 @@ test('pairing v:2 rewrite preserves other fields; redactSecrets works', () => {
   assert.equal(redacted.includes(TOKEN), false)
   assert.equal(redacted.includes('device-secret-token-value'), false)
   assert.match(redacted, /orca:\/\/pair\?code=\[REDACTED\]/)
+  const bearer = redactSecrets('cli failed Authorization: Bearer FAKE_BEARER and Bearer OTHER_BEARER')
+  assert.equal(bearer.includes('FAKE_BEARER'), false)
+  assert.equal(bearer.includes('OTHER_BEARER'), false)
+  assert.match(bearer, /Authorization: Bearer \[REDACTED\]/)
 })
 
 test('worker getState / saveConfig / setToken never returns the token', async () => {
@@ -3052,6 +3059,334 @@ test('v0.2 F4: cached fleet 401, pairing errors, and bridge connect errors trans
     assert.equal(switchedEn.lastError, 'Auth token is required')
   } finally {
     await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+const PAIRING_SENTINEL = 'SENTINELPAIRINGTOKEN99'
+const PLUGIN_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function fakeCliPairingUrl(scope: 'mobile' | 'runtime' = 'mobile'): string {
+  return `orca://pair?code=${encodeBase64Url(
+    JSON.stringify({
+      v: 2,
+      endpoint: 'ws://127.0.0.1:6768',
+      deviceToken: PAIRING_SENTINEL,
+      publicKeyB64: 'pk',
+      scope
+    })
+  )}`
+}
+
+function snapshotPluginTree(root: string): Map<string, string> {
+  const out = new Map<string, string>()
+  const skip = new Set(['.git', '.orca', 'node_modules'])
+  const walk = (dir: string, rel: string) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (skip.has(ent.name)) continue
+      const abs = path.join(dir, ent.name)
+      const child = rel ? `${rel}/${ent.name}` : ent.name
+      if (ent.isDirectory()) walk(abs, child)
+      else if (ent.isFile() || ent.isSymbolicLink()) {
+        const st = fs.lstatSync(abs)
+        out.set(child, `${st.size}:${st.mtimeMs}:${st.mode}`)
+      }
+    }
+  }
+  walk(root, '')
+  return out
+}
+
+function assertTreeUnchanged(before: Map<string, string>, after: Map<string, string>): void {
+  assert.deepEqual([...after.keys()].sort(), [...before.keys()].sort())
+  for (const [key, value] of before) {
+    assert.equal(after.get(key), value, `plugin tree changed at ${key}`)
+  }
+}
+
+function assertNoPairingLeak(worker: { host: { data: () => { storage: unknown } }; posts: readonly { payload?: unknown }[]; logs: readonly string[] }): void {
+  const blob = JSON.stringify({
+    storage: worker.host.data().storage,
+    posts: worker.posts,
+    logs: worker.logs
+  })
+  assert.equal(blob.includes(PAIRING_SENTINEL), false)
+  assert.equal(blob.includes('orca://pair'), false)
+}
+
+async function mountConfiguredPairingWorker(opts?: {
+  pairingCacheTtlMs?: number
+  platformUrl?: { desktop: string; mobile: string }
+}) {
+  const urls = opts?.platformUrl ?? {
+    desktop: fakeCliPairingUrl('runtime'),
+    mobile: fakeCliPairingUrl('mobile')
+  }
+  setWorkerOptions({
+    pairingCacheTtlMs: opts?.pairingCacheTtlMs,
+    runOrcaCli: async (args) => {
+      if (args[0] === 'pair') {
+        const mobile = args.includes('--mobile')
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { pairingUrl: mobile ? urls.mobile : urls.desktop }
+          }),
+          stderr: ''
+        }
+      }
+      throw new Error(`unexpected argv: ${args.join(' ')}`)
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  await worker.request('orcaTunnel.saveConfig', {
+    relayHost: 'relay.example.com',
+    serverId: 'desk-1',
+    autoConnect: false
+  })
+  return worker
+}
+
+test('resolveOrcaCliCommand prefers a trusted ORCA_CLI_COMMAND from an isolated PATH', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-cli-resolve-'))
+  try {
+    const exe = path.join(dir, process.platform === 'win32' ? 'orca.exe' : 'orca')
+    fs.writeFileSync(exe, process.platform === 'win32' ? 'MZ' : '#!/bin/sh\nexit 0\n', {
+      mode: 0o755
+    })
+    assert.equal(isTrustedOrcaCliPath(exe), true)
+    assert.equal(resolveOrcaCliCommand({ ORCA_CLI_COMMAND: exe }), exe)
+    assert.equal(resolveOrcaCliCommand({ PATH: dir }), exe)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('isTrustedOrcaCliPath rejects directories, relative paths, non-executables, and Windows shims', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-cli-trust-'))
+  try {
+    const exe = path.join(dir, process.platform === 'win32' ? 'orca.exe' : 'orca')
+    fs.writeFileSync(exe, process.platform === 'win32' ? 'MZ' : '#!/bin/sh\nexit 0\n', {
+      mode: 0o755
+    })
+    const nonExec = path.join(dir, 'not-exec')
+    fs.writeFileSync(nonExec, 'not executable\n', { mode: 0o644 })
+    const cmd = path.join(dir, 'orca.cmd')
+    fs.writeFileSync(cmd, '@echo off\n', { mode: 0o755 })
+    const bat = path.join(dir, 'orca.bat')
+    fs.writeFileSync(bat, '@echo off\n', { mode: 0o755 })
+    const readme = path.join(dir, 'README.md')
+    fs.writeFileSync(readme, 'not a cli\n', { mode: 0o644 })
+    const winExe = path.join(dir, 'orca-cli.exe')
+    fs.writeFileSync(winExe, 'MZ', { mode: 0o644 })
+    const winBare = path.join(dir, 'orca-cli')
+    fs.writeFileSync(winBare, 'MZ', { mode: 0o755 })
+
+    assert.equal(isTrustedOrcaCliPath(dir), false)
+    assert.equal(isTrustedOrcaCliPath('orca'), false)
+    assert.equal(isTrustedOrcaCliPath('./orca'), false)
+    if (process.platform !== 'win32') {
+      assert.equal(isTrustedOrcaCliPath(nonExec), false)
+    }
+    assert.equal(isTrustedOrcaCliPath(cmd), false)
+    assert.equal(isTrustedOrcaCliPath(bat), false)
+    assert.equal(isTrustedOrcaCliPath(exe), true)
+    assert.equal(isTrustedOrcaCliPath(readme, 'win32'), false)
+    assert.equal(isTrustedOrcaCliPath(cmd, 'win32'), false)
+    assert.equal(isTrustedOrcaCliPath(bat, 'win32'), false)
+    assert.equal(isTrustedOrcaCliPath(winBare, 'win32'), false)
+    assert.equal(isTrustedOrcaCliPath(winExe, 'win32'), true)
+    assert.throws(
+      () => resolveOrcaCliCommand({ ORCA_CLI_COMMAND: cmd }),
+      /not a trusted executable/
+    )
+    assert.throws(
+      () => resolveOrcaCliCommand({ ORCA_CLI_COMMAND: dir }),
+      /not a trusted executable/
+    )
+    assert.throws(
+      () => resolveOrcaCliCommand({ ORCA_CLI_COMMAND: 'orca' }),
+      /not a trusted executable/
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('generatePairing desktop and mobile leave the plugin tree unchanged and return qrRows not qrAsset', async () => {
+  const worker = await mountConfiguredPairingWorker()
+  try {
+    const before = snapshotPluginTree(PLUGIN_ROOT)
+    const desktop = await worker.request('orcaTunnel.generatePairing', { platform: 'desktop' })
+    assert.equal(desktop.ok, true)
+    if (desktop.ok) {
+      assert.equal('qrAsset' in desktop, false)
+      assert.equal(desktop.qrRows, undefined)
+      assert.equal(typeof desktop.expiresAt, 'number')
+      assert.match(desktop.pairingUrl, /^orca:\/\/pair\?code=/)
+    }
+    const mobile = await worker.request('orcaTunnel.generatePairing', { platform: 'mobile' })
+    assert.equal(mobile.ok, true)
+    if (mobile.ok) {
+      assert.equal('qrAsset' in mobile, false)
+      assert.ok(Array.isArray(mobile.qrRows))
+      assert.ok((mobile.qrRows?.length ?? 0) > 0)
+      assert.equal(typeof mobile.qrDim, 'number')
+      assert.equal(typeof mobile.expiresAt, 'number')
+    }
+    const after = snapshotPluginTree(PLUGIN_ROOT)
+    assertTreeUnchanged(before, after)
+    assert.equal(fs.existsSync(path.join(PLUGIN_ROOT, 'assets', 'qr-latest.svg')), false)
+
+    const latest = await worker.request('orcaTunnel.getLatestPairing')
+    assert.equal(latest.ok, true)
+    if (latest.ok) {
+      assert.ok(latest.pairing)
+      assert.equal(latest.pairing?.mode, 'mobile')
+      assert.deepEqual(latest.pairing?.qrRows, mobile.ok ? mobile.qrRows : undefined)
+    }
+    assertNoPairingLeak(worker)
+    const state = await worker.request('orcaTunnel.getState')
+    assert.equal(typeof state.pairingEpoch, 'number')
+    assert.equal(JSON.stringify(state).includes(PAIRING_SENTINEL), false)
+    assert.equal(JSON.stringify(state).includes('orca://pair'), false)
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('hung orca pair is discarded after relayHost, serverId, or setToken changes', async () => {
+  for (const change of ['relayHost', 'serverId', 'setToken'] as const) {
+    let release: ((value: { stdout: string; stderr: string }) => void) | undefined
+    setWorkerOptions({
+      runOrcaCli: () =>
+        new Promise((resolve) => {
+          release = resolve
+        })
+    })
+    const host = mockHost({
+      capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      await worker.request('orcaTunnel.saveConfig', {
+        relayHost: 'relay.example.com',
+        serverId: 'desk-1',
+        autoConnect: false
+      })
+      const pending = worker.request('orcaTunnel.generatePairing', { platform: 'mobile' })
+      await new Promise((r) => setTimeout(r, 20))
+      if (change === 'relayHost') {
+        await worker.request('orcaTunnel.saveConfig', { relayHost: 'other.example.com' })
+      } else if (change === 'serverId') {
+        await worker.request('orcaTunnel.saveConfig', { serverId: 'desk-2' })
+      } else {
+        await worker.request('orcaTunnel.setToken', { token: TOKEN })
+      }
+      release?.({
+        stdout: JSON.stringify({
+          ok: true,
+          result: { pairingUrl: fakeCliPairingUrl('mobile') }
+        }),
+        stderr: ''
+      })
+      const result = await pending
+      assert.equal(result.ok, false)
+      const latest = await worker.request('orcaTunnel.getLatestPairing')
+      assert.equal(latest.ok, true)
+      if (latest.ok) assert.equal(latest.pairing, null)
+      assertNoPairingLeak(worker)
+    } finally {
+      await worker.deactivate()
+      setWorkerOptions()
+    }
+  }
+})
+
+test('rewritePairing soft-rejects a 16396-character input without caching', async () => {
+  const worker = await mountConfiguredPairingWorker()
+  try {
+    const result = await worker.request('orcaTunnel.rewritePairing', {
+      pairing: 'x'.repeat(16396)
+    })
+    assert.equal(result.ok, false)
+    if (!result.ok) {
+      assert.equal(result.errorCode, 'pairing.errTooLong')
+      assert.match(result.error, /16396/)
+    }
+    const latest = await worker.request('orcaTunnel.getLatestPairing')
+    assert.equal(latest.ok, true)
+    if (latest.ok) assert.equal(latest.pairing, null)
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('getLatestPairing restores the in-memory snapshot and clears after TTL, host change, token change, and deactivate', async () => {
+  const worker = await mountConfiguredPairingWorker({ pairingCacheTtlMs: 40 })
+  try {
+    const mobile = await worker.request('orcaTunnel.generatePairing', { platform: 'mobile' })
+    assert.equal(mobile.ok, true)
+    const restored = await worker.request('orcaTunnel.getLatestPairing')
+    assert.equal(restored.ok, true)
+    if (restored.ok) assert.ok(restored.pairing?.pairingUrl)
+
+    await new Promise((r) => setTimeout(r, 60))
+    const expired = await worker.request('orcaTunnel.getLatestPairing')
+    assert.equal(expired.ok, true)
+    if (expired.ok) assert.equal(expired.pairing, null)
+
+    const again = await worker.request('orcaTunnel.generatePairing', { platform: 'mobile' })
+    assert.equal(again.ok, true)
+    await worker.request('orcaTunnel.saveConfig', { locale: 'en' })
+    const afterLocale = await worker.request('orcaTunnel.getLatestPairing')
+    assert.equal(afterLocale.ok, true)
+    if (afterLocale.ok) assert.ok(afterLocale.pairing)
+
+    await worker.request('orcaTunnel.saveConfig', { relayHost: 'other.example.com' })
+    const afterHost = await worker.request('orcaTunnel.getLatestPairing')
+    assert.equal(afterHost.ok, true)
+    if (afterHost.ok) assert.equal(afterHost.pairing, null)
+
+    await worker.request('orcaTunnel.saveConfig', { relayHost: 'relay.example.com' })
+    const regen = await worker.request('orcaTunnel.generatePairing', { platform: 'desktop' })
+    assert.equal(regen.ok, true)
+    await worker.request('orcaTunnel.setToken', { token: TOKEN })
+    const afterToken = await worker.request('orcaTunnel.getLatestPairing')
+    assert.equal(afterToken.ok, true)
+    if (afterToken.ok) assert.equal(afterToken.pairing, null)
+
+    const regen2 = await worker.request('orcaTunnel.generatePairing', { platform: 'mobile' })
+    assert.equal(regen2.ok, true)
+    const beforeClear = await worker.request('orcaTunnel.getState')
+    const epochBeforeClear = beforeClear.pairingEpoch
+    await worker.request('orcaTunnel.clearLatestPairing')
+    const afterClear = await worker.request('orcaTunnel.getState')
+    assert.equal(afterClear.pairingEpoch, epochBeforeClear)
+    const cleared = await worker.request('orcaTunnel.getLatestPairing')
+    assert.equal(cleared.ok, true)
+    if (cleared.ok) assert.equal(cleared.pairing, null)
+
+    const regen3 = await worker.request('orcaTunnel.generatePairing', { platform: 'mobile' })
+    assert.equal(regen3.ok, true)
+    assertNoPairingLeak(worker)
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+
+  const remounted = await mountConfiguredPairingWorker()
+  try {
+    const afterDeactivate = await remounted.request('orcaTunnel.getLatestPairing')
+    assert.equal(afterDeactivate.ok, true)
+    if (afterDeactivate.ok) assert.equal(afterDeactivate.pairing, null)
+  } finally {
+    await remounted.deactivate()
     setWorkerOptions()
   }
   forceExitUnderOrca()

@@ -144,6 +144,8 @@ export type BridgeState = {
   hasToken: boolean
   /** Non-sensitive generation bumped on saveConfig / setToken / clearToken. */
   configGen: number
+  /** Non-sensitive pairing context epoch; bumped when host/server/token is invalidated. */
+  pairingEpoch: number
   latencyMs: number | null
   connectedAt: number | null
   activeSessions: number
@@ -156,12 +158,20 @@ export type BridgeState = {
   fleet?: FleetResult | null
 }
 
+export type PairingMode = 'desktop' | 'mobile'
+
+export const PAIRING_URL_DISPLAY_MAX = 16 * 1024
+
+export type QrRun = { dark: boolean; len: number }
+
 export type PairingResult = {
   ok: true
   pairingUrl: string
   endpoint: string
-  /** Plugin-relative SVG path for `<Image src>` (never a remote/data URL). */
-  qrAsset?: string
+  expiresAt: number
+  /** Horizontal QR runs for declarative Box rendering. Never a file path. */
+  qrRows?: QrRun[][]
+  qrDim?: number
   qrVersion?: number
   qrErrorCode?: MessageKey
 } | {
@@ -173,13 +183,30 @@ export type PairingResult = {
 }
 
 export type PrepareQrResult =
-  | { ok: true; src: string; version: number; size: number }
+  | { ok: true; qrRows: QrRun[][]; dim: number; version: number; size: number; nodeCount: number }
   | {
       ok: false
       errorCode: MessageKey
       maxBytes?: number
       inputBytes?: number
     }
+
+/** In-memory pairing snapshot. Never persisted to storage:own. */
+export type LatestPairingSnapshot = {
+  mode: PairingMode
+  pairingUrl: string
+  endpoint: string
+  qrRows?: QrRun[][]
+  qrDim?: number
+  qrVersion?: number
+  qrErrorCode?: MessageKey
+  createdAt: number
+  expiresAt: number
+}
+
+export type LatestPairingResult =
+  | { ok: true; pairing: LatestPairingSnapshot | null }
+  | { ok: false; error: string }
 
 export type RelayAuthority =
   | { ok: true; host: string; hostname: string; port: number | null }
@@ -707,6 +734,12 @@ declare module 'orca' {
     'orcaTunnel.prepareQr': {
       input: { text: string }
       output: PrepareQrResult
+    }
+    'orcaTunnel.getLatestPairing': {
+      output: LatestPairingResult
+    }
+    'orcaTunnel.clearLatestPairing': {
+      output: LatestPairingResult
     }
   }
 

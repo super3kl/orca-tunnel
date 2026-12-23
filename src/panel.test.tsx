@@ -1,8 +1,12 @@
 import { mock } from 'node:test'
-import { assert, mockHost, mount, test } from 'orca/testing'
+import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
 import type { BridgeNodeMeta, BridgeState, FleetResult, RelayConfig, UpdateView } from './protocol.ts'
 import scenarios, { github } from './panel.check.ts'
 import * as panel from './panel'
+import { encodeQrRuns } from './qr.ts'
+import { encodeBase64Url } from './pairing.ts'
+import * as workerMain from './worker.ts'
+import { setWorkerOptions } from './worker.ts'
 
 const NOW = 1_765_000_000_000
 
@@ -21,6 +25,7 @@ function baseState(overrides: Partial<BridgeState> = {}): BridgeState {
     status: 'stopped',
     hasToken: false,
     configGen: 0,
+    pairingEpoch: 0,
     latencyMs: null,
     connectedAt: null,
     activeSessions: 0,
@@ -789,4 +794,683 @@ test('v0.2 F4 panel: cached fleet 401 and bridge errors re-translate immediately
   assert.equal(view.find({ text: 'Authentication failed (check Auth token)' }), null)
   assert.deepEqual(view.errors, [])
   await view.unmount()
+})
+
+const PANEL_PAIRING_URL = `orca://pair?code=${'B'.repeat(364 - 'orca://pair?code='.length)}`
+const PANEL_QR = (() => {
+  const rendered = encodeQrRuns(PANEL_PAIRING_URL, { ecc: 'L' })
+  if (!rendered.ok) throw new Error('panel pairing fixture failed to encode')
+  return rendered
+})()
+
+function pairingSuccess(overrides: Record<string, unknown> = {}) {
+  return {
+    ok: true as const,
+    pairingUrl: PANEL_PAIRING_URL,
+    endpoint: 'wss://orca.example.com/s/desk-1',
+    expiresAt: Date.now() + 300_000,
+    qrRows: PANEL_QR.rows,
+    qrDim: PANEL_QR.dim,
+    qrVersion: PANEL_QR.version,
+    ...overrides
+  }
+}
+
+function pairingState(overrides: Partial<BridgeState> = {}) {
+  return baseState({
+    hasToken: true,
+    config: {
+      relayHost: 'orca.example.com',
+      serverId: 'desk-1',
+      localOrcaPort: 6768,
+      localOrcaPath: '/',
+      autoConnect: false,
+      heartbeatIntervalMs: 20_000
+    },
+    ...overrides
+  })
+}
+
+function pairingHost(overrides: Record<string, unknown> = {}) {
+  return mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    requests: {
+      'orcaTunnel.getState': () => pairingState(),
+      'orcaTunnel.getUpdates': () => github,
+      'orcaTunnel.fetchFleet': () => sampleFleet(),
+      'orcaTunnel.getLatestPairing': () => ({ ok: true as const, pairing: null }),
+      'orcaTunnel.clearLatestPairing': () => ({ ok: true as const, pairing: null }),
+      'orcaTunnel.generatePairing': () => pairingSuccess(),
+      'orcaTunnel.rewritePairing': (input: { pairing: string }) => {
+        if (typeof input.pairing === 'string' && input.pairing.length > 16_384) {
+          return {
+            ok: false as const,
+            error: `Pairing link is too long to display (${input.pairing.length} > 16384 characters)`,
+            errorCode: 'pairing.errTooLong' as const
+          }
+        }
+        return { ok: false as const, error: 'not in test' }
+      },
+      ...overrides
+    }
+  })
+}
+
+function assertPairingQr(view: {
+  find: (q: { type?: string; text?: string; label?: string }) => unknown
+  tree: () => unknown
+}) {
+  assert.ok(view.find({ text: 'Mobile pairing QR code' }))
+  assert.equal(view.find({ type: 'CodeView' }), null)
+  assert.equal(view.find({ type: 'Image' }), null)
+  const tree = JSON.stringify(view.tree())
+  const totalPx = PANEL_QR.dim * 4
+  assert.equal(tree.includes(`"width":${totalPx}`), true)
+  assert.equal(tree.includes(`"height":${totalPx}`), true)
+}
+
+test('mobile pairing success shows the relay URL and Box QR without Image warnings', async () => {
+  const host = pairingHost()
+  const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+  try {
+    await view.settled()
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    assertPairingQr(view)
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.equal(JSON.stringify(view.warnings).includes('ignored invalid src'), false)
+    assert.equal(JSON.stringify(view.tree()).includes('Unsupported'), false)
+  } finally {
+    await view.unmount()
+  }
+
+  const dark = await mount(panel, { host, locale: 'en', theme: 'dark' })
+  try {
+    await dark.settled()
+    await dark.press({ text: 'Generate mobile pairing code (with QR)' })
+    await dark.settled()
+    assertPairingQr(dark)
+    assert.deepEqual(dark.errors, [])
+    assert.deepEqual(dark.warnings, [])
+  } finally {
+    await dark.unmount()
+  }
+})
+
+test('panel remount restores the latest pairing from worker memory', async () => {
+  let cached: {
+    mode: 'mobile'
+    pairingUrl: string
+    endpoint: string
+    qrRows: typeof PANEL_QR.rows
+    qrDim: number
+    qrVersion: number
+    createdAt: number
+    expiresAt: number
+  } | null = null
+  const host = pairingHost({
+    'orcaTunnel.generatePairing': () => {
+      cached = {
+        mode: 'mobile',
+        pairingUrl: PANEL_PAIRING_URL,
+        endpoint: 'wss://orca.example.com/s/desk-1',
+        qrRows: PANEL_QR.rows,
+        qrDim: PANEL_QR.dim,
+        qrVersion: PANEL_QR.version,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 300_000
+      }
+      return pairingSuccess({ expiresAt: cached.expiresAt })
+    },
+    'orcaTunnel.getLatestPairing': () => ({ ok: true as const, pairing: cached })
+  })
+  const first = await mount(panel, { host, locale: 'en' })
+  try {
+    await first.press({ text: 'Generate mobile pairing code (with QR)' })
+    await first.settled()
+    assert.ok(first.find({ text: PANEL_PAIRING_URL }))
+  } finally {
+    await first.unmount()
+  }
+
+  const second = await mount(panel, { host, locale: 'en', theme: 'light' })
+  try {
+    await second.settled()
+    assert.ok(second.find({ text: PANEL_PAIRING_URL }))
+    assertPairingQr(second)
+    assert.deepEqual(second.errors, [])
+    assert.deepEqual(second.warnings, [])
+  } finally {
+    await second.unmount()
+  }
+})
+
+test('panel remount restores cached pairing after a delayed nonzero pairingEpoch', async () => {
+  const cached = {
+    mode: 'mobile' as const,
+    pairingUrl: PANEL_PAIRING_URL,
+    endpoint: 'wss://orca.example.com/s/desk-1',
+    qrRows: PANEL_QR.rows,
+    qrDim: PANEL_QR.dim,
+    qrVersion: PANEL_QR.version,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 300_000
+  }
+  let stateAt = 0
+  let latestAt = 0
+  const host = pairingHost({
+    'orcaTunnel.getState': async () => {
+      await new Promise((r) => setTimeout(r, 30))
+      stateAt = Date.now()
+      return pairingState({ pairingEpoch: 2 })
+    },
+    'orcaTunnel.getLatestPairing': () => {
+      latestAt = Date.now()
+      return { ok: true as const, pairing: cached }
+    }
+  })
+  const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+  try {
+    await view.settled()
+    assert.ok(stateAt > 0)
+    assert.ok(latestAt >= stateAt)
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    assertPairingQr(view)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('clear then regenerate survives a later same-config stateChanged', async () => {
+  let cached: {
+    mode: 'mobile'
+    pairingUrl: string
+    endpoint: string
+    qrRows: typeof PANEL_QR.rows
+    qrDim: number
+    qrVersion: number
+    createdAt: number
+    expiresAt: number
+  } | null = null
+  let state = pairingState({ pairingEpoch: 2 })
+  const host = pairingHost({
+    'orcaTunnel.getState': () => state,
+    'orcaTunnel.generatePairing': () => {
+      cached = {
+        mode: 'mobile',
+        pairingUrl: PANEL_PAIRING_URL,
+        endpoint: 'wss://orca.example.com/s/desk-1',
+        qrRows: PANEL_QR.rows,
+        qrDim: PANEL_QR.dim,
+        qrVersion: PANEL_QR.version,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 300_000
+      }
+      return pairingSuccess()
+    },
+    'orcaTunnel.clearLatestPairing': () => {
+      cached = null
+      return { ok: true as const, pairing: null }
+    },
+    'orcaTunnel.getLatestPairing': () => ({ ok: true as const, pairing: cached })
+  })
+  const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+  try {
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    await view.press({ text: 'Clear pairing code' })
+    await view.settled()
+    assert.equal(view.find({ text: PANEL_PAIRING_URL }), null)
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    await view.post('orcaTunnel.state', pairingState({ pairingEpoch: 2 }))
+    await view.settled()
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    assertPairingQr(view)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('expired pairing display does not cancel an in-flight regenerate', async () => {
+  let calls = 0
+  let release: ((value: ReturnType<typeof pairingSuccess>) => void) | undefined
+  const host = pairingHost({
+    'orcaTunnel.generatePairing': () => {
+      calls++
+      if (calls === 1) return pairingSuccess({ expiresAt: Date.now() + 40 })
+      return new Promise((resolve) => {
+        release = resolve
+      })
+    }
+  })
+  const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+  try {
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    const pending = view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await new Promise((r) => setTimeout(r, 80))
+    release?.(pairingSuccess())
+    await pending
+    await view.settled()
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    assertPairingQr(view)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('clear RPC rejection unlocks busy after a hung generate', async () => {
+  let release: ((value: ReturnType<typeof pairingSuccess>) => void) | undefined
+  let calls = 0
+  const host = pairingHost({
+    'orcaTunnel.generatePairing': () => {
+      calls++
+      if (calls === 1) return pairingSuccess()
+      return new Promise((resolve) => {
+        release = resolve
+      })
+    },
+    'orcaTunnel.clearLatestPairing': () => {
+      throw new Error('clear failed')
+    }
+  })
+  const view = await mount(panel, { host, locale: 'en' })
+  try {
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    const pending = view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await new Promise((r) => setTimeout(r, 15))
+    const clearing = view.press({ text: 'Clear pairing code' })
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(view.find({ text: 'Generate mobile pairing code (with QR)' })?.disabled, false)
+    assert.ok(view.find({ text: 'Pairing request failed: clear failed' }))
+    release?.(pairingSuccess())
+    await Promise.all([pending, clearing])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('pairing button RPC rejection shows a bilingual error and clears loading', async () => {
+  const host = pairingHost({
+    'orcaTunnel.generatePairing': () => {
+      throw new Error('cli unavailable')
+    }
+  })
+  const view = await mount(panel, { host, locale: 'en' })
+  try {
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    assert.ok(view.find({ text: 'Pairing request failed: cli unavailable' }))
+    assert.equal(view.find({ text: 'Generate mobile pairing code (with QR)' })?.disabled, false)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+
+  const zh = await mount(panel, { host, locale: 'zh-CN' })
+  try {
+    await zh.press({ text: '生成移动端配对码（含二维码）' })
+    await zh.settled()
+    assert.ok(zh.find({ text: '配对请求失败: cli unavailable' }))
+    assert.deepEqual(zh.errors, [])
+  } finally {
+    await zh.unmount()
+  }
+})
+
+test('pairing request errors redact Authorization Bearer details', async () => {
+  const host = pairingHost({
+    'orcaTunnel.generatePairing': () => {
+      throw new Error('cli unavailable Authorization: Bearer FAKE_BEARER')
+    }
+  })
+  const view = await mount(panel, { host, locale: 'en' })
+  try {
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    assert.equal(JSON.stringify(view.tree()).includes('FAKE_BEARER'), false)
+    assert.ok(view.find({ text: /Pairing request failed:.*Bearer \[REDACTED\]/ }))
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('late pairing result after host change is discarded', async () => {
+  let release: ((value: ReturnType<typeof pairingSuccess>) => void) | undefined
+  let state = pairingState()
+  const host = pairingHost({
+    'orcaTunnel.getState': () => state,
+    'orcaTunnel.generatePairing': () =>
+      new Promise((resolve) => {
+        release = resolve
+      })
+  })
+  const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+  try {
+    await view.settled()
+    const pending = view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await new Promise((r) => setTimeout(r, 15))
+    state = pairingState({
+      pairingEpoch: 1,
+      config: {
+        relayHost: 'other.example.com',
+        serverId: 'desk-1',
+        localOrcaPort: 6768,
+        localOrcaPath: '/',
+        autoConnect: false,
+        heartbeatIntervalMs: 20_000
+      }
+    })
+    const posted = view.post('orcaTunnel.state', state)
+    await new Promise((r) => setTimeout(r, 15))
+    release?.(pairingSuccess())
+    await Promise.all([posted, pending])
+    await view.settled()
+    assert.equal(view.find({ text: PANEL_PAIRING_URL }), null)
+    assert.equal(view.find({ text: 'Mobile pairing QR code' }), null)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('replacing the token while hasToken stays true clears the pairing view', async () => {
+  let state = pairingState({ pairingEpoch: 0 })
+  const host = pairingHost({
+    'orcaTunnel.getState': () => state
+  })
+  const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+  try {
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    state = pairingState({ hasToken: true, pairingEpoch: 1 })
+    await view.post('orcaTunnel.state', state)
+    await view.settled()
+    assert.equal(view.find({ text: PANEL_PAIRING_URL }), null)
+    assert.equal(view.find({ text: 'Mobile pairing QR code' }), null)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('stale pairing finally does not unlock a newer in-flight request', async () => {
+  const resolvers: Array<(value: ReturnType<typeof pairingSuccess>) => void> = []
+  let state = pairingState()
+  const host = pairingHost({
+    'orcaTunnel.getState': () => state,
+    'orcaTunnel.generatePairing': () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve)
+      })
+  })
+  const view = await mount(panel, { host, locale: 'en' })
+  try {
+    const first = view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(view.find({ text: 'Generate mobile pairing code (with QR)' })?.disabled, true)
+    state = pairingState({ pairingEpoch: 1 })
+    const posted = view.post('orcaTunnel.state', state)
+    await new Promise((r) => setTimeout(r, 15))
+    const second = view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(resolvers.length, 2)
+    resolvers[0]?.(pairingSuccess())
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(view.find({ text: 'Generate mobile pairing code (with QR)' })?.disabled, true)
+    assert.equal(view.find({ text: PANEL_PAIRING_URL }), null)
+    resolvers[1]?.(pairingSuccess())
+    await Promise.all([posted, first, second])
+    await view.settled()
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    assert.equal(view.find({ text: 'Generate mobile pairing code (with QR)' })?.disabled, false)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('pairing expiry and config change also clear the manual pairing input', async () => {
+  const host = pairingHost({
+    'orcaTunnel.generatePairing': () => pairingSuccess({ expiresAt: Date.now() + 400 })
+  })
+  const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+  try {
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    await view.toggle({ type: 'Collapsible', label: 'Have a pairing code? Convert manually' })
+    await view.settled()
+    await view.type({ label: 'Paste pairing link or code' }, 'manual-secret-input', { replace: true })
+    await view.settled()
+    assert.equal(view.valueOf({ label: 'Paste pairing link or code' }), 'manual-secret-input')
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    await new Promise((r) => setTimeout(r, 450))
+    await view.settled()
+    assert.equal(view.find({ text: PANEL_PAIRING_URL }), null)
+    assert.equal(view.valueOf({ label: 'Paste pairing link or code' }), '')
+  } finally {
+    await view.unmount()
+  }
+
+  let state = pairingState({ pairingEpoch: 2 })
+  const configHost = pairingHost({
+    'orcaTunnel.getState': () => state
+  })
+  const configView = await mount(panel, { host: configHost, locale: 'en' })
+  try {
+    await configView.press({ text: 'Generate mobile pairing code (with QR)' })
+    await configView.settled()
+    await configView.toggle({ type: 'Collapsible', label: 'Have a pairing code? Convert manually' })
+    await configView.settled()
+    await configView.type({ label: 'Paste pairing link or code' }, 'manual-secret-input', { replace: true })
+    await configView.settled()
+    assert.equal(configView.valueOf({ label: 'Paste pairing link or code' }), 'manual-secret-input')
+    state = pairingState({ pairingEpoch: 3, hasToken: true })
+    await configView.post('orcaTunnel.state', state)
+    await configView.settled()
+    assert.equal(configView.find({ text: PANEL_PAIRING_URL }), null)
+    assert.equal(configView.valueOf({ label: 'Paste pairing link or code' }), '')
+  } finally {
+    await configView.unmount()
+  }
+})
+
+test('pairing view expires and restore rejects an already expired snapshot', async () => {
+  const host = pairingHost({
+    'orcaTunnel.generatePairing': () => pairingSuccess({ expiresAt: Date.now() + 40 })
+  })
+  const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+  try {
+    await view.press({ text: 'Generate mobile pairing code (with QR)' })
+    await view.settled()
+    assert.ok(view.find({ text: PANEL_PAIRING_URL }))
+    await new Promise((r) => setTimeout(r, 80))
+    await view.settled()
+    assert.equal(view.find({ text: PANEL_PAIRING_URL }), null)
+    assert.ok(view.find({ text: 'Pairing code expired' }))
+  } finally {
+    await view.unmount()
+  }
+
+  const expiredHost = pairingHost({
+    'orcaTunnel.getLatestPairing': () => ({
+      ok: true as const,
+      pairing: {
+        mode: 'mobile' as const,
+        pairingUrl: PANEL_PAIRING_URL,
+        endpoint: 'wss://orca.example.com/s/desk-1',
+        qrRows: PANEL_QR.rows,
+        qrDim: PANEL_QR.dim,
+        qrVersion: PANEL_QR.version,
+        createdAt: Date.now() - 1000,
+        expiresAt: Date.now() - 1
+      }
+    })
+  })
+  const restored = await mount(panel, { host: expiredHost, locale: 'en' })
+  try {
+    await restored.settled()
+    assert.equal(restored.find({ text: PANEL_PAIRING_URL }), null)
+    assert.ok(restored.find({ text: 'Pairing code expired' }))
+  } finally {
+    await restored.unmount()
+  }
+})
+
+test('manual rewrite rejects an oversized pairing result without caching it on screen', async () => {
+  const host = pairingHost({
+    'orcaTunnel.rewritePairing': () => ({
+      ok: true as const,
+      pairingUrl: 'x'.repeat(16396),
+      endpoint: 'wss://orca.example.com/s/desk-1',
+      expiresAt: Date.now() + 300_000
+    })
+  })
+  const view = await mount(panel, { host, locale: 'en' })
+  try {
+    await view.toggle({ type: 'Collapsible', label: 'Have a pairing code? Convert manually' })
+    await view.settled()
+    await view.type({ label: 'Paste pairing link or code' }, 'orca://pair?code=short', { replace: true })
+    await view.press({ text: 'Convert to relay pairing link' })
+    await view.settled()
+    assert.ok(view.find({ text: /Pairing link is too long to display \(16396 > 16384 characters\)/ }))
+    assert.equal(view.find({ text: 'x'.repeat(32) }), null)
+    assert.equal(JSON.stringify(view.warnings).includes('ignored invalid value'), false)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+const WORKER_PANEL_TOKEN = 'panel-worker-token-0123456789'
+const WORKER_PANEL_SENTINEL = 'WORKERPANELPAIRTOKEN99'
+
+function workerCliPairingUrl(): string {
+  return `orca://pair?code=${encodeBase64Url(
+    JSON.stringify({
+      v: 2,
+      endpoint: 'ws://127.0.0.1:6768',
+      deviceToken: WORKER_PANEL_SENTINEL,
+      publicKeyB64: 'pk',
+      scope: 'mobile'
+    })
+  )}`
+}
+
+async function mountPairingWorker() {
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      if (args[0] === 'pair') {
+        return {
+          stdout: JSON.stringify({ ok: true, result: { pairingUrl: workerCliPairingUrl() } }),
+          stderr: ''
+        }
+      }
+      throw new Error(`unexpected argv: ${args.join(' ')}`)
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(workerMain, { host })
+  await worker.request('orcaTunnel.saveConfig', {
+    relayHost: 'orca.example.com',
+    serverId: 'desk-1',
+    autoConnect: false
+  })
+  await worker.request('orcaTunnel.setToken', { token: WORKER_PANEL_TOKEN })
+  return worker
+}
+
+function panelHostFromWorker(worker: Awaited<ReturnType<typeof mountPairingWorker>>) {
+  return mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+    requests: {
+      'orcaTunnel.getState': () => worker.request('orcaTunnel.getState'),
+      'orcaTunnel.getUpdates': () => github,
+      'orcaTunnel.fetchFleet': () => sampleFleet(),
+      'orcaTunnel.getLatestPairing': () => worker.request('orcaTunnel.getLatestPairing'),
+      'orcaTunnel.clearLatestPairing': () => worker.request('orcaTunnel.clearLatestPairing'),
+      'orcaTunnel.generatePairing': (input) => worker.request('orcaTunnel.generatePairing', input),
+      'orcaTunnel.rewritePairing': (input) => worker.request('orcaTunnel.rewritePairing', input)
+    }
+  })
+}
+
+function assertLivePairingQr(view: {
+  find: (q: { type?: string; text?: string | RegExp; label?: string }) => unknown
+}) {
+  assert.ok(view.find({ text: 'Mobile pairing QR code' }))
+  assert.equal(view.find({ type: 'CodeView' }), null)
+  assert.equal(view.find({ type: 'Image' }), null)
+}
+
+test('real worker remount restores cached pairing after a nonzero pairingEpoch', async () => {
+  const worker = await mountPairingWorker()
+  try {
+    const state = await worker.request('orcaTunnel.getState') as BridgeState
+    assert.ok(state.pairingEpoch >= 2)
+    const generated = await worker.request('orcaTunnel.generatePairing', { platform: 'mobile' }) as {
+      ok: boolean
+      pairingUrl?: string
+    }
+    assert.equal(generated.ok, true)
+    const host = panelHostFromWorker(worker)
+    const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+    try {
+      await view.settled()
+      assert.ok(view.find({ text: /orca:\/\/pair\?code=/ }))
+      assertLivePairingQr(view)
+      assert.deepEqual(view.errors, [])
+    } finally {
+      await view.unmount()
+    }
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('real worker clear then regenerate survives a later same-config stateChanged', async () => {
+  const worker = await mountPairingWorker()
+  try {
+    const host = panelHostFromWorker(worker)
+    const view = await mount(panel, { host, locale: 'en', theme: 'light' })
+    try {
+      await view.settled()
+      await view.press({ text: 'Generate mobile pairing code (with QR)' })
+      await view.settled()
+      assert.ok(view.find({ text: /orca:\/\/pair\?code=/ }))
+      const beforeClear = await worker.request('orcaTunnel.getState') as BridgeState
+      await view.press({ text: 'Clear pairing code' })
+      await view.settled()
+      assert.equal(view.find({ text: /orca:\/\/pair\?code=/ }), null)
+      await view.press({ text: 'Generate mobile pairing code (with QR)' })
+      await view.settled()
+      assert.ok(view.find({ text: /orca:\/\/pair\?code=/ }))
+      assertLivePairingQr(view)
+      const after = await worker.request('orcaTunnel.getState') as BridgeState
+      assert.equal(after.pairingEpoch, beforeClear.pairingEpoch)
+      await view.post('orcaTunnel.state', after)
+      await view.settled()
+      assert.ok(view.find({ text: /orca:\/\/pair\?code=/ }))
+      assertLivePairingQr(view)
+      const blob = JSON.stringify(worker.host.data().storage)
+      assert.equal(blob.includes(WORKER_PANEL_SENTINEL), false)
+      assert.equal(blob.includes('orca://pair'), false)
+    } finally {
+      await view.unmount()
+    }
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
 })

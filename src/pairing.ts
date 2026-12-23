@@ -424,6 +424,8 @@ export function redactSecrets(text: string, extraSecrets: readonly string[] = []
 
   out = out.replace(/orca:\/\/pair\?code=[A-Za-z0-9._~+=\-/]+/gi, 'orca://pair?code=[REDACTED]')
   out = out.replace(/#pairing=[A-Za-z0-9._~+=\-/]+/gi, '#pairing=[REDACTED]')
+  out = out.replace(/Authorization:\s*Bearer\s+\S+/gi, 'Authorization: Bearer [REDACTED]')
+  out = out.replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
   out = out.replace(
     /("(?:deviceToken|publicKeyB64)"\s*:\s*")(?:\\.|[^"\\])*(")/g,
     '$1[REDACTED]$2'

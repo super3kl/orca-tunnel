@@ -615,6 +615,224 @@ export function svgToDataUri(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
 }
 
+/** ISO/IEC 18004 quiet zone: 4 light modules on every side. */
+export const QR_QUIET_ZONE = QUIET_ZONE
+
+export type QrUnicodeOptions = {
+  ecc?: QrEcc
+  softMaxBytes?: number
+  quiet?: number
+  /**
+   * When true, swap glyph polarity so dark modules stay visually dark on a
+   * dark CodeView (light foreground on dark background).
+   */
+  invert?: boolean
+}
+
+export type QrUnicodeOk = {
+  ok: true
+  text: string
+  version: number
+  ecc: QrEcc
+  size: number
+  rows: number
+  cols: number
+}
+
+export type QrUnicodeResult = QrUnicodeOk | QrEncodeErr
+
+function moduleDark(
+  modules: boolean[][],
+  x: number,
+  y: number,
+  quiet: number
+): boolean {
+  const n = modules.length
+  const mx = x - quiet
+  const my = y - quiet
+  if (mx < 0 || my < 0 || mx >= n || my >= n) return false
+  return modules[my][mx] === true
+}
+
+function halfBlock(upperDark: boolean, lowerDark: boolean): string {
+  if (upperDark && lowerDark) return '█'
+  if (upperDark) return '▀'
+  if (lowerDark) return '▄'
+  return ' '
+}
+
+/**
+ * Render a QR module grid as a Unicode half-block matrix.
+ * Dark modules use ▀ / ▄ / █ (same polarity as `orca pair --mobile` after
+ * stripping ANSI). Light modules and the quiet zone are spaces.
+ */
+export function modulesToUnicode(
+  modules: boolean[][],
+  opts?: { quiet?: number; invert?: boolean }
+): string {
+  const quiet = opts?.quiet ?? QR_QUIET_ZONE
+  const invert = opts?.invert === true
+  const n = modules.length
+  const dim = n + quiet * 2
+  const lines: string[] = []
+  for (let y = 0; y < dim; y += 2) {
+    let line = ''
+    for (let x = 0; x < dim; x++) {
+      let upper = moduleDark(modules, x, y, quiet)
+      let lower = y + 1 < dim ? moduleDark(modules, x, y + 1, quiet) : false
+      if (invert) {
+        upper = !upper
+        lower = !lower
+      }
+      line += halfBlock(upper, lower)
+    }
+    lines.push(line)
+  }
+  return lines.join('\n')
+}
+
+/** Flip Unicode QR polarity for the opposite panel theme. */
+export function invertQrUnicode(text: string): string {
+  let out = ''
+  for (const ch of text) {
+    if (ch === '█') out += ' '
+    else if (ch === ' ') out += '█'
+    else if (ch === '▀') out += '▄'
+    else if (ch === '▄') out += '▀'
+    else out += ch
+  }
+  return out
+}
+
+/**
+ * Encode UTF-8 text as a scan-ready Unicode QR. Soft-fails like encodeQr.
+ * Default quiet zone is 4 modules; default polarity is dark-on-light.
+ */
+export function renderQrUnicode(
+  data: string,
+  options?: QrUnicodeOptions
+): QrUnicodeResult {
+  const encoded = encodeQr(typeof data === 'string' ? data : '', {
+    ecc: options?.ecc,
+    softMaxBytes: options?.softMaxBytes
+  })
+  if (!encoded.ok) return encoded
+  const quiet = options?.quiet ?? QR_QUIET_ZONE
+  const text = modulesToUnicode(encoded.modules, {
+    quiet,
+    invert: options?.invert === true
+  })
+  const rows = text.length === 0 ? 0 : text.split('\n').length
+  const cols = rows === 0 ? 0 : text.split('\n')[0]!.length
+  return {
+    ok: true,
+    text,
+    version: encoded.version,
+    ecc: encoded.ecc,
+    size: encoded.size,
+    rows,
+    cols
+  }
+}
+
+export const QR_MODULE_PX = 4
+export const QR_NODE_BUDGET = 4200
+
+export type QrRun = { dark: boolean; len: number }
+
+export type QrRunsOk = {
+  ok: true
+  rows: QrRun[][]
+  version: number
+  ecc: QrEcc
+  size: number
+  quiet: number
+  dim: number
+  nodeCount: number
+}
+
+export type QrRunsResult = QrRunsOk | QrEncodeErr
+
+function moduleAt(
+  modules: boolean[][],
+  x: number,
+  y: number,
+  quiet: number
+): boolean {
+  const n = modules.length
+  const mx = x - quiet
+  const my = y - quiet
+  if (mx < 0 || my < 0 || mx >= n || my >= n) return false
+  return modules[my][mx] === true
+}
+
+/** Horizontal same-color runs for a module grid, including the quiet zone. */
+export function modulesToRuns(
+  modules: boolean[][],
+  opts?: { quiet?: number; invert?: boolean }
+): QrRun[][] {
+  const quiet = opts?.quiet ?? QR_QUIET_ZONE
+  const invert = opts?.invert === true
+  const dim = modules.length + quiet * 2
+  const rows: QrRun[][] = []
+  for (let y = 0; y < dim; y++) {
+    const runs: QrRun[] = []
+    let currentDark = invert ? !moduleAt(modules, 0, y, quiet) : moduleAt(modules, 0, y, quiet)
+    let len = 1
+    for (let x = 1; x < dim; x++) {
+      let dark = moduleAt(modules, x, y, quiet)
+      if (invert) dark = !dark
+      if (dark === currentDark) {
+        len++
+      } else {
+        runs.push({ dark: currentDark, len })
+        currentDark = dark
+        len = 1
+      }
+    }
+    runs.push({ dark: currentDark, len })
+    rows.push(runs)
+  }
+  return rows
+}
+
+/** Declarative Box node count for run-length QR: container + row + light run + 2 per dark run. */
+export function countQrRunNodes(rows: readonly (readonly QrRun[])[]): number {
+  let nodes = 1
+  for (const row of rows) {
+    nodes += 1
+    for (const run of row) nodes += run.dark ? 2 : 1
+  }
+  return nodes
+}
+
+/**
+ * Encode pairing text as compact horizontal runs. Defaults to ECC L so a
+ * 364-byte mobile URL stays at version 12 (73×73 with quiet zone).
+ */
+export function encodeQrRuns(
+  data: string,
+  options?: { ecc?: QrEcc; softMaxBytes?: number; quiet?: number; invert?: boolean }
+): QrRunsResult {
+  const encoded = encodeQr(typeof data === 'string' ? data : '', {
+    ecc: options?.ecc ?? 'L',
+    softMaxBytes: options?.softMaxBytes
+  })
+  if (!encoded.ok) return encoded
+  const quiet = options?.quiet ?? QR_QUIET_ZONE
+  const rows = modulesToRuns(encoded.modules, { quiet, invert: options?.invert === true })
+  return {
+    ok: true,
+    rows,
+    version: encoded.version,
+    ecc: encoded.ecc,
+    size: encoded.size,
+    quiet,
+    dim: encoded.size + quiet * 2,
+    nodeCount: countQrRunNodes(rows)
+  }
+}
+
 /**
  * Encode UTF-8 text as QR. Prefers ECC M, falls back to L.
  * Soft-fails when empty or beyond softMaxBytes / absolute capacity.
