@@ -15,6 +15,12 @@
 - **无头 Linux 桥接** — `deploy/bridge/install-bridge.sh` + `bridge-daemon.mjs`，无需 Orca 桌面端
 - **VPS 一键升级** — `install-vps.sh --upgrade` 保留 `/etc/orca-tunnel/orca-tunnel.env`，刷新代码、重启单元并探测 `/health`
 
+## v0.3.4 更新内容
+
+- **桌面插件 ID 改为 `ws-tunnel`** — Git 安装后的插件键为 `super3kl.ws-tunnel`（本地加载为 `local.ws-tunnel`）。展示名、面板 / 命令 / 状态栏 ID、GitHub 仓库 `super3kl/orca-tunnel` 以及内部 `orcaTunnel.*` 键名保持不变。此变更用于避开当前 Orca 将 `orca-` 插件 ID 前缀保留给官方插件的策略。
+- **中继与无头桥接不变** — 公网协议、VPS 部署以及已锁定的 macOS `v0.3.0 → v0.3.1` 升级脚本仍停留在 v0.3.3 兼容线。安装桌面插件 v0.3.4 不要求同步升级中继或无头桥接。Diagnose 将中继与无头桥接 0.3.3 视为与桌面 0.3.4 兼容。
+- **旧桌面安装无法原地改名** — `orca plugin update` 不能把 `super3kl.orca-tunnel` 变成 `super3kl.ws-tunnel`。请按下方迁移步骤操作。
+
 ## v0.3.3 更新内容
 
 - **面板内移动端配对二维码** — 生成或改写移动端配对链接后，面板绘制可扫码的 Box 游程二维码，并带无缝四模块静区。插件树不再写盘；最新配对仅保存在 worker 内存中，带短时 TTL，TTL 内面板重挂时可尝试恢复，直到过期或中继、节点、令牌变更。
@@ -85,17 +91,30 @@ orca.example.com {
 
 ### 2. Orca 桌面插件
 
-```sh
-# 目录 / GitHub 正式安装
-orca plugin install super3kl/orca-tunnel
+本插件从 GitHub 安装，不是官方 Orca 目录条目。安装坐标是仓库 `owner/repo`；安装后的插件键是 `<publisher>.<manifest.id>`（对本仓库做 Git 安装时为 `super3kl.ws-tunnel`）。`publisher.package` 不是插件键格式。
 
-# 后续原生更新（使用已安装的 plugin key；目录安装一般为 publisher.package）
-orca plugin update super3kl.orca-tunnel
-# 本地 / 其他 publisher 的 key 形如 local.orca-tunnel 或 <publisher>.orca-tunnel。
-# `orca plugin update --all` 会更新本机全部已安装插件（不只本插件）。
+```sh
+# 全新 Git 安装 v0.3.4 起使用的桌面插件身份
+orca plugin install super3kl/orca-tunnel@v0.3.4 --environment local
+
+# 已安装 super3kl.ws-tunnel 后的原地更新
+orca plugin update super3kl.ws-tunnel --environment local
+orca plugin list --environment local
+# 本地 / 其他 publisher 的 key 形如 local.ws-tunnel 或 <publisher>.ws-tunnel。
+# `orca plugin update --all` 会更新本机全部已安装插件，但不能把 super3kl.orca-tunnel 改名。
 ```
 
-在 **Orca Tunnel** 面板中：填写 **Relay host**（如 `orca.example.com`）、**Server ID**（每机唯一）、保存 Bearer token，然后点 **Connect**。可用 **Generate Desktop / Mobile**、扫描 QR，或将 `orca://pair?code=…` 粘贴到改写配对。随时切换 **EN / 中文**；点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.3`），并验证 `GET /api/servers` 鉴权。
+**从 `super3kl.orca-tunnel`（v0.3.3 及更早）迁移。** 不要先卸载：卸载会删除该插件的配置目录。`update` 不能原地改名。
+
+1. 记下当前中继地址、serverId、端口、语言和更新偏好，并确认能从可信凭据处重新取得 token。
+2. 断开连接、关闭自动连接，然后禁用旧桌面插件：`orca plugin disable super3kl.orca-tunnel --environment local`。
+3. 安装新身份：`orca plugin install super3kl/orca-tunnel@v0.3.4 --environment local`，并自行审核权限提示。
+4. 重新填写中继地址、serverId 和 token，并按需恢复非默认端口、语言和更新检查偏好，连接后核对 Diagnose / 配对。
+5. 确认新插件稳定后，再决定是否执行 `orca plugin uninstall super3kl.orca-tunnel --environment local`。
+
+同一中继、同一 serverId 不要让旧桌面插件、新桌面插件与无头桥接同时在线；后接入的已认证桥会顶替先接入的会话（关闭码 4009）。
+
+在 **Orca Tunnel** 面板中：填写 **Relay host**（如 `orca.example.com`）、**Server ID**（每机唯一）、保存 Bearer token，然后点 **Connect**。可用 **Generate Desktop / Mobile**、扫描 QR，或将 `orca://pair?code=…` 粘贴到改写配对。随时切换 **EN / 中文**；点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.4`），并验证 `GET /api/servers` 鉴权。
 
 本地开发加载（交互式审批）：
 
@@ -236,7 +255,7 @@ bash deploy/bridge/install-bridge.sh --dry-run
 
 ## 发布
 
-1. 更新 `orca-plugin.json` 的 `version`（并与 `server/package.json`、桥接 `VERSION` 保持一致）。
+1. 更新桌面插件 `orca-plugin.json` 的 `version`。中继与无头桥接可以停留在此前的兼容版本；v0.3.4 是桌面身份迁移，不要求服务端同步升版。
 2. 提交、推送、打标签 `v<version>`。
 3. 添加 GitHub topic `orca-plugin`。
 4. `orca plugin release-entry . --json` 生成目录粘贴条目。

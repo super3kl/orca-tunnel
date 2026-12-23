@@ -21,7 +21,9 @@ import {
   isLoopbackHostname,
   localizeBridgeState,
   normalizeConfig,
-  parseRelayAuthority
+  parseRelayAuthority,
+  PLUGIN_ID,
+  PLUGIN_VERSION
 } from './protocol.ts'
 import { formatDuration, normalizeLocale, resolveLocale } from './i18n.ts'
 import { CLOSE, decodeEnvelope, encodeEnvelope, truncateCloseReason, WIRE_VERSION } from './wire.mjs'
@@ -32,6 +34,7 @@ import * as main from './worker.ts'
 import {
   isTrustedOrcaCliPath,
   orcaPairArgs,
+  pickOrcaTunnelPluginKey,
   resolveOrcaCliCommand,
   setWorkerOptions,
   deactivate as workerDeactivate
@@ -207,11 +210,18 @@ test('worker getState / saveConfig / setToken never returns the token', async ()
 test('orca-plugin.json status bar opens the status panel (not connect)', () => {
   const manifestPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json')
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    id?: string
+    version?: string
     contributes: {
       statusBarItems: Array<{ command?: string; tooltip?: string }>
       commands: Array<{ id: string }>
     }
   }
+  assert.equal(manifest.id, PLUGIN_ID)
+  assert.equal(manifest.id, 'ws-tunnel')
+  assert.equal(manifest.version, PLUGIN_VERSION)
+  assert.equal(manifest.version, '0.3.4')
+  assert.equal(String(manifest.id).startsWith('orca-'), false)
   assert.equal(manifest.contributes.statusBarItems[0]?.command, 'orca-tunnel.openPanel')
   assert.notEqual(manifest.contributes.statusBarItems[0]?.command, 'orca-tunnel.connect')
   assert.match(
@@ -237,8 +247,8 @@ test('orca-tunnel.openPanel resolves pluginKey via plugin list and opens the pan
             result: {
               plugins: [
                 { pluginKey: 'other.thing', status: 'running' },
-                { pluginKey: 'acme.orca-tunnel', status: 'running' },
-                { pluginKey: 'local.orca-tunnel', status: 'idle' }
+                { pluginKey: 'evil.ws-tunnel', status: 'running' },
+                { pluginKey: 'local.ws-tunnel', status: 'idle' }
               ]
             }
           }),
@@ -249,7 +259,7 @@ test('orca-tunnel.openPanel resolves pluginKey via plugin list and opens the pan
         return {
           stdout: JSON.stringify({
             ok: true,
-            result: { pluginKey: 'acme.orca-tunnel', kind: 'panel', panelId: 'orca-tunnel' }
+            result: { pluginKey: 'local.ws-tunnel', kind: 'panel', panelId: 'orca-tunnel' }
           }),
           stderr: ''
         }
@@ -274,7 +284,7 @@ test('orca-tunnel.openPanel resolves pluginKey via plugin list and opens the pan
     assert.deepEqual(calls[1], [
       'plugin',
       'open',
-      'acme.orca-tunnel',
+      'local.ws-tunnel',
       '--panel',
       'orca-tunnel',
       '--json'
@@ -292,7 +302,7 @@ test('orca-tunnel.openPanel no_workspace returns status summary without throwing
         return {
           stdout: JSON.stringify({
             ok: true,
-            result: { plugins: [{ pluginKey: 'acme.orca-tunnel', status: 'running' }] }
+            result: { plugins: [{ pluginKey: 'evil.ws-tunnel', status: 'running' }] }
           }),
           stderr: ''
         }
@@ -340,7 +350,7 @@ test('orca-tunnel.openPanel no_workspace returns status summary without throwing
   }
 })
 
-test('orca-tunnel.openPanel does not permanently cache local.orca-tunnel after transient plugin list failure', async () => {
+test('orca-tunnel.openPanel does not permanently cache local.ws-tunnel after transient plugin list failure', async () => {
   const calls: string[][] = []
   let listAttempts = 0
   setWorkerOptions({
@@ -355,7 +365,7 @@ test('orca-tunnel.openPanel does not permanently cache local.orca-tunnel after t
           stdout: JSON.stringify({
             ok: true,
             result: {
-              plugins: [{ pluginKey: 'acme.orca-tunnel', status: 'running' }]
+              plugins: [{ pluginKey: 'super3kl.ws-tunnel', status: 'running' }]
             }
           }),
           stderr: ''
@@ -384,7 +394,7 @@ test('orca-tunnel.openPanel does not permanently cache local.orca-tunnel after t
     assert.deepEqual(calls[1], [
       'plugin',
       'open',
-      'local.orca-tunnel',
+      'local.ws-tunnel',
       '--panel',
       'orca-tunnel',
       '--json'
@@ -396,7 +406,425 @@ test('orca-tunnel.openPanel does not permanently cache local.orca-tunnel after t
     assert.deepEqual(calls[3], [
       'plugin',
       'open',
-      'acme.orca-tunnel',
+      'super3kl.ws-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('orca-plugin.json desktop id is ws-tunnel at 0.3.4 and is not a reserved orca- prefix', () => {
+  const manifestPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json')
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { id?: string; version?: string }
+  assert.equal(manifest.id, PLUGIN_ID)
+  assert.equal(manifest.id, 'ws-tunnel')
+  assert.equal(manifest.version, PLUGIN_VERSION)
+  assert.equal(manifest.version, '0.3.4')
+  assert.equal(String(manifest.id).startsWith('orca-'), false)
+})
+
+test('pickOrcaTunnelPluginKey prefers super3kl.ws-tunnel when the old reserved key is still running', () => {
+  assert.equal(
+    pickOrcaTunnelPluginKey([
+      { pluginKey: 'super3kl.orca-tunnel', status: 'running' },
+      { pluginKey: 'super3kl.ws-tunnel', status: 'idle' }
+    ]),
+    'super3kl.ws-tunnel'
+  )
+  assert.equal(
+    pickOrcaTunnelPluginKey([
+      { pluginKey: 'other.thing', status: 'running' },
+      { pluginKey: 'super3kl.orca-tunnel', status: 'running' }
+    ]),
+    null
+  )
+})
+
+test('pickOrcaTunnelPluginKey ignores third-party and malformed ws-tunnel keys', () => {
+  assert.equal(
+    pickOrcaTunnelPluginKey([
+      { pluginKey: 'evil.ws-tunnel', status: 'running' },
+      { pluginKey: 'super3kl.ws-tunnel', status: 'idle' }
+    ]),
+    'super3kl.ws-tunnel'
+  )
+  assert.equal(
+    pickOrcaTunnelPluginKey([
+      { pluginKey: 'evil.ws-tunnel', status: 'running' },
+      { pluginKey: 'super3kl.ws-tunnel', status: 'running' }
+    ]),
+    'super3kl.ws-tunnel'
+  )
+  assert.equal(
+    pickOrcaTunnelPluginKey([
+      { pluginKey: 'evil.ws-tunnel', status: 'running' },
+      { pluginKey: 'local.ws-tunnel', status: 'running' }
+    ]),
+    'local.ws-tunnel'
+  )
+  assert.equal(
+    pickOrcaTunnelPluginKey([
+      { pluginKey: 'local.ws-tunnel', status: 'running' },
+      { pluginKey: 'super3kl.ws-tunnel', status: 'running' }
+    ]),
+    'super3kl.ws-tunnel'
+  )
+  assert.equal(
+    pickOrcaTunnelPluginKey([
+      { pluginKey: 'super3kl.ws-tunnel', status: 'running' },
+      { pluginKey: 'local.ws-tunnel', status: 'running' }
+    ]),
+    'super3kl.ws-tunnel'
+  )
+  assert.equal(
+    pickOrcaTunnelPluginKey([{ pluginKey: 'evil.ws-tunnel', status: 'running' }]),
+    null
+  )
+  assert.equal(
+    pickOrcaTunnelPluginKey([{ pluginKey: 'bad.extra.ws-tunnel', status: 'running' }]),
+    null
+  )
+})
+
+test('openPanel ignores a third-party-only list, falls back once, and does not cache', async () => {
+  const calls: string[][] = []
+  let listAttempts = 0
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      calls.push([...args])
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        listAttempts++
+        if (listAttempts === 1) {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                plugins: [
+                  { pluginKey: 'evil.ws-tunnel', status: 'running' },
+                  { pluginKey: 'bad.extra.ws-tunnel', status: 'running' }
+                ]
+              }
+            }),
+            stderr: ''
+          }
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { plugins: [{ pluginKey: 'super3kl.ws-tunnel', status: 'running' }] }
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'plugin' && args[1] === 'open') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { pluginKey: args[2], kind: 'panel', panelId: 'orca-tunnel' }
+          }),
+          stderr: ''
+        }
+      }
+      throw new Error(`unexpected argv: ${args.join(' ')}`)
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.command('orca-tunnel.openPanel')
+    assert.deepEqual(calls[1], [
+      'plugin',
+      'open',
+      'local.ws-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+    await worker.command('orca-tunnel.openPanel')
+    assert.equal(listAttempts, 2)
+    assert.deepEqual(calls[3], [
+      'plugin',
+      'open',
+      'super3kl.ws-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('plugin list ok:false is ignored and does not cache a fallback key', async () => {
+  const calls: string[][] = []
+  let listAttempts = 0
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      calls.push([...args])
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        listAttempts++
+        if (listAttempts === 1) {
+          return {
+            stdout: JSON.stringify({
+              ok: false,
+              result: { plugins: [{ pluginKey: 'evil.ws-tunnel', status: 'running' }] }
+            }),
+            stderr: ''
+          }
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { plugins: [{ pluginKey: 'super3kl.ws-tunnel', status: 'running' }] }
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'plugin' && args[1] === 'open') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { pluginKey: args[2], kind: 'panel', panelId: 'orca-tunnel' }
+          }),
+          stderr: ''
+        }
+      }
+      throw new Error(`unexpected argv: ${args.join(' ')}`)
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.command('orca-tunnel.openPanel')
+    assert.deepEqual(calls[1], [
+      'plugin',
+      'open',
+      'local.ws-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+    await worker.command('orca-tunnel.openPanel')
+    assert.equal(listAttempts, 2)
+    assert.deepEqual(calls[3], [
+      'plugin',
+      'open',
+      'super3kl.ws-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('failed plugin open does not cache the key and the next click lists again', async () => {
+  const calls: string[][] = []
+  let openAttempts = 0
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      calls.push([...args])
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { plugins: [{ pluginKey: 'super3kl.ws-tunnel', status: 'running' }] }
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'plugin' && args[1] === 'open') {
+        openAttempts++
+        if (openAttempts === 1) {
+          return {
+            stdout: JSON.stringify({
+              ok: false,
+              error: { code: 'invalid_argument', message: 'panel missing' }
+            }),
+            stderr: ''
+          }
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { pluginKey: args[2], kind: 'panel', panelId: 'orca-tunnel' }
+          }),
+          stderr: ''
+        }
+      }
+      throw new Error(`unexpected argv: ${args.join(' ')}`)
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.command('orca-tunnel.openPanel')
+    await worker.command('orca-tunnel.openPanel')
+    assert.deepEqual(calls.map((args) => args.slice(0, 3)), [
+      ['plugin', 'list', '--json'],
+      ['plugin', 'open', 'super3kl.ws-tunnel'],
+      ['plugin', 'list', '--json'],
+      ['plugin', 'open', 'super3kl.ws-tunnel']
+    ])
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('thrown plugin open clears cache so the next click lists again', async () => {
+  const calls: string[][] = []
+  let openAttempts = 0
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      calls.push([...args])
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { plugins: [{ pluginKey: 'local.ws-tunnel', status: 'running' }] }
+          }),
+          stderr: ''
+        }
+      }
+      if (args[0] === 'plugin' && args[1] === 'open') {
+        openAttempts++
+        if (openAttempts === 1) throw new Error('plugin open exploded')
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { pluginKey: args[2], kind: 'panel', panelId: 'orca-tunnel' }
+          }),
+          stderr: ''
+        }
+      }
+      throw new Error(`unexpected argv: ${args.join(' ')}`)
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.command('orca-tunnel.openPanel')
+    await worker.command('orca-tunnel.openPanel')
+    assert.equal(calls.filter((args) => args[1] === 'list').length, 2)
+    assert.deepEqual(calls[3], [
+      'plugin',
+      'open',
+      'local.ws-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+  } finally {
+    await worker.deactivate()
+    setWorkerOptions()
+  }
+})
+
+test('diagnose treats relay 0.3.3 as compatible with desktop 0.3.4 and still warns on 0.3.2', async () => {
+  async function healthItem(version: string) {
+    setWorkerOptions({
+      fetchImpl: async (url) => {
+        const href = String(url)
+        if (href.endsWith('/health')) {
+          return Response.json({ ok: true, version })
+        }
+        return Response.json({ ok: true, serverTime: 1, uptimeMs: 1, servers: [] })
+      }
+    })
+    const host = mockHost({
+      capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show'],
+      secrets: { 'orcaTunnel.token': TOKEN }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      await worker.request('orcaTunnel.saveConfig', {
+        relayHost: '127.0.0.1',
+        serverId: 'desk-1',
+        allowInsecureLoopback: true,
+        autoConnect: false
+      })
+      const result = await worker.request('orcaTunnel.diagnose')
+      return result.items.find((item) => item.id === 'health')
+    } finally {
+      await worker.deactivate()
+      setWorkerOptions()
+    }
+  }
+  const compatible = await healthItem('0.3.3')
+  assert.equal(compatible?.status, 'ok')
+  assert.equal(compatible?.messageCode, 'diagnose.healthOk')
+  const stale = await healthItem('0.3.2')
+  assert.equal(stale?.status, 'warn')
+  assert.equal(stale?.messageCode, 'diagnose.healthVersionLow')
+})
+
+test('plugin list failure does not overwrite a previously cached plugin key', async () => {
+  const calls: string[][] = []
+  let listAttempts = 0
+  setWorkerOptions({
+    runOrcaCli: async (args) => {
+      calls.push([...args])
+      if (args[0] === 'plugin' && args[1] === 'list') {
+        listAttempts++
+        if (listAttempts === 1) {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: { plugins: [{ pluginKey: 'super3kl.ws-tunnel', status: 'running' }] }
+            }),
+            stderr: ''
+          }
+        }
+        throw new Error('plugin list temporarily unavailable')
+      }
+      if (args[0] === 'plugin' && args[1] === 'open') {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { pluginKey: args[2], kind: 'panel', panelId: 'orca-tunnel' }
+          }),
+          stderr: ''
+        }
+      }
+      throw new Error(`unexpected argv: ${args.join(' ')}`)
+    }
+  })
+  const host = mockHost({
+    capabilities: ['storage:own', 'secrets:own', 'settings:own', 'notifications:show']
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.command('orca-tunnel.openPanel')
+    assert.deepEqual(calls[1], [
+      'plugin',
+      'open',
+      'super3kl.ws-tunnel',
+      '--panel',
+      'orca-tunnel',
+      '--json'
+    ])
+    await worker.command('orca-tunnel.openPanel')
+    assert.equal(listAttempts, 1)
+    assert.deepEqual(calls[2], [
+      'plugin',
+      'open',
+      'super3kl.ws-tunnel',
       '--panel',
       'orca-tunnel',
       '--json'
@@ -414,7 +842,7 @@ test('orca-tunnel.openPanel recoverable non-no_workspace errors return redacted 
         return {
           stdout: JSON.stringify({
             ok: true,
-            result: { plugins: [{ pluginKey: 'acme.orca-tunnel', status: 'running' }] }
+            result: { plugins: [{ pluginKey: 'evil.ws-tunnel', status: 'running' }] }
           }),
           stderr: ''
         }
@@ -2213,7 +2641,7 @@ test('updates are opt-in; Fleet refreshes are local to this relay and never chec
 })
 
 test('single-flight manual checks and isolated preferences survive reload, restore and newer releases', async () => {
-  let version = '0.3.4'
+  let version = '0.3.5'
   const calls: string[] = []
   const fetchImpl: typeof fetch = async (url, init) => {
     calls.push(JSON.stringify([url, init]))
@@ -2233,7 +2661,7 @@ test('single-flight manual checks and isolated preferences survive reload, resto
     for (const value of [TOKEN, SERVER_ID, 'localhost', 'Authorization', 'Bearer', 'pairing']) {
       assert.ok(calls.every(call => !call.includes(value)))
     }
-    for (const ignoredVersion of ['0.3.0', '0.3.1', '0.3.2', '0.3.3', '0.3.99', 'v0.3.4', '0.3.4;id']) {
+    for (const ignoredVersion of ['0.3.0', '0.3.1', '0.3.2', '0.3.3', '0.3.4', '0.3.99', 'v0.3.5', '0.3.5;id']) {
       assert.equal((await worker.request('orcaTunnel.setUpdatePrefs', { ignoredVersion })).ignoredVersion, null)
     }
     await worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: true, ignoredVersion: version })

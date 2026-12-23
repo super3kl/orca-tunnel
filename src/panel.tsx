@@ -47,6 +47,9 @@ import {
   GITHUB_REPO,
   isStableVersion,
   localizeFleetResult,
+  MIN_COMPAT_SERVER_VERSION,
+  PLUGIN_ID_MIN_VERSION,
+  PLUGIN_KEY,
   PLUGIN_VERSION,
   statusLabel,
   versionLink,
@@ -1337,6 +1340,23 @@ function UpgradeGuide({ locale, node }: { locale: Locale; node?: FleetServerNode
     const supported = plugin ? unix || platform === 'win32' : unix && node.meta?.mode === 'headless'
     if (!isStableVersion(current) || (node && !supported)) return info('updates.verify')
     if (!isStableVersion(target)) return info('updates.needGithub')
+    if (plugin && compareVersions(target, PLUGIN_ID_MIN_VERSION) === -1) {
+      return (
+        <Stack gap="xs">
+          {info('updates.copy')}
+          <Input label={t(locale, 'updates.list')} value="orca plugin list --environment local --json" />
+          <Text size="xs" tone="warning">{t(locale, 'updates.legacyPluginId', { version: PLUGIN_ID_MIN_VERSION })}</Text>
+        </Stack>
+      )
+    }
+    const headlessDesktopOnly =
+      !plugin &&
+      target === PLUGIN_ID_MIN_VERSION &&
+      compareVersions(current, MIN_COMPAT_SERVER_VERSION) !== -1 &&
+      compareVersions(current, target) === -1
+    if (headlessDesktopOnly) {
+      return <Text size="xs">{t(locale, 'updates.headlessCompat', { version: PLUGIN_ID_MIN_VERSION })}</Text>
+    }
     if (!plugin && platform === 'darwin' && !(current === '0.3.0' && target === '0.3.1')) {
       return info('updates.macUnsupported')
     }
@@ -1353,16 +1373,28 @@ function UpgradeGuide({ locale, node }: { locale: Locale; node?: FleetServerNode
       )
     }
     const mac = 'bash deploy/bridge/upgrade-macos-bridge.sh --git-repo . --git-ref v0.3.1'
+    const migrateDesktop = plugin && compareVersions(current, PLUGIN_ID_MIN_VERSION) === -1
     return (
       <Stack gap="xs">
         {info('updates.copy')}
         {plugin ? (
-          <>
-            <Input label={t(locale, 'updates.list')} value="orca plugin list --environment local --json" />
-            {info('updates.plugin')}
-            {!downgrade ? <Input label={t(locale, 'updates.follow')} value="orca plugin update super3kl.orca-tunnel --environment local" /> : null}
-            <Input label={t(locale, 'updates.install')} value={`orca plugin install ${GITHUB_REPO}@v${target} --environment local`} />
-          </>
+          migrateDesktop ? (
+            <>
+              <Input label={t(locale, 'updates.list')} value="orca plugin list --environment local" />
+              <Text size="xs" tone="warning">{t(locale, 'updates.migrate')}</Text>
+              <Input label={t(locale, 'updates.disable')} value="orca plugin disable super3kl.orca-tunnel --environment local" />
+              <Input label={t(locale, 'updates.install')} value={`orca plugin install ${GITHUB_REPO}@v${target} --environment local`} />
+            </>
+          ) : (
+            <>
+              <Input label={t(locale, 'updates.list')} value="orca plugin list --environment local --json" />
+              {info('updates.plugin')}
+              {!downgrade && compareVersions(current, PLUGIN_ID_MIN_VERSION) !== -1 ? (
+                <Input label={t(locale, 'updates.follow')} value={`orca plugin update ${PLUGIN_KEY} --environment local`} />
+              ) : null}
+              <Input label={t(locale, 'updates.install')} value={`orca plugin install ${GITHUB_REPO}@v${target} --environment local`} />
+            </>
+          )
         ) : platform === 'darwin' ? (
           <>
             {info('updates.mac')}
@@ -1506,7 +1538,12 @@ function FleetCard({ locale }: { locale: Locale }) {
               const connectedMs = Math.max(0, snapshot.serverTime - node.connectedAt)
               const plat = platformLabel(locale, node.meta?.platform)
               const version = node.meta?.version
-              const behind = isStableVersion(version) && isStableVersion(target) && compareVersions(version, target) === -1
+              const desktopOnlyHeadless =
+                node.meta?.mode === 'headless' &&
+                isStableVersion(version) &&
+                target === PLUGIN_ID_MIN_VERSION &&
+                compareVersions(version, MIN_COMPAT_SERVER_VERSION) !== -1
+              const behind = isStableVersion(version) && isStableVersion(target) && compareVersions(version, target) === -1 && !desktopOnlyHeadless
               const open = read(managedNode) === node.serverId
               return (
                 <Box

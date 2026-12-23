@@ -1,8 +1,8 @@
 {
   "manifestVersion": 2,
-  "id": "orca-tunnel",
+  "id": "ws-tunnel",
   "name": "Orca Tunnel",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Self-hosted WebSocket relay: bridge your local Orca through a single-domain VPS for multi-machine pairing.",
   "license": "MIT",
   "engines": {

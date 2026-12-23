@@ -15,6 +15,12 @@ Self-hosted WebSocket tunnel/relay for [Orca](https://github.com/stablyai/orca) 
 - **Headless Linux bridge** — `deploy/bridge/install-bridge.sh` + `bridge-daemon.mjs` for nodes without the Orca desktop app
 - **One-command VPS upgrade** — `install-vps.sh --upgrade` preserves `/etc/orca-tunnel/orca-tunnel.env`, refreshes code, restarts the unit, and probes `/health`
 
+## What's new in v0.3.4
+
+- **Desktop plugin ID is now `ws-tunnel`** — The Git install key is `super3kl.ws-tunnel` (local loads use `local.ws-tunnel`). Display name, panel/command/status-bar IDs, GitHub repository `super3kl/orca-tunnel`, and internal `orcaTunnel.*` keys stay the same. This avoids current Orca builds that reserve the `orca-` plugin-ID prefix.
+- **Relay and headless bridge are unchanged** — Public protocol, VPS deploy, and the locked macOS `v0.3.0 → v0.3.1` upgrader stay on the v0.3.3 line. You do not need to upgrade the relay or headless bridge to install desktop plugin v0.3.4. Diagnose treats relay and headless 0.3.3 as compatible with desktop 0.3.4.
+- **Existing desktop installs cannot rename in place** — `orca plugin update` cannot turn `super3kl.orca-tunnel` into `super3kl.ws-tunnel`. Follow the migration steps below.
+
 ## What's new in v0.3.3
 
 - **In-panel mobile pairing QR** — Generate or rewrite a mobile pairing link and the panel draws a scannable Box run-length QR with a seamless four-module quiet zone. The plugin tree is not written; the latest pairing stays in worker memory with a short TTL and can be restored within the TTL after a remount until it expires or the relay, server, or token changes.
@@ -85,17 +91,30 @@ Or use Docker Compose under `deploy/vps/` (`ORCA_TUNNEL_TOKEN` required; optiona
 
 ### 2. Orca desktop plugin
 
-```sh
-# Catalog / GitHub install
-orca plugin install super3kl/orca-tunnel
+This plugin is installed from GitHub, not from the official Orca catalog. The install coordinate is the repository `owner/repo`; the installed plugin key is `<publisher>.<manifest.id>` (`super3kl.ws-tunnel` for a Git install of this repo). `publisher.package` is not the key format.
 
-# Later updates (use your installed plugin key; publisher.package for catalog installs)
-orca plugin update super3kl.orca-tunnel
-# Local / alternate publisher keys look like local.orca-tunnel or <publisher>.orca-tunnel.
-# `orca plugin update --all` refreshes every installed plugin (not just this one).
+```sh
+# Fresh Git install of the desktop plugin identity introduced in v0.3.4
+orca plugin install super3kl/orca-tunnel@v0.3.4 --environment local
+
+# Later in-place updates of an existing super3kl.ws-tunnel install
+orca plugin update super3kl.ws-tunnel --environment local
+orca plugin list --environment local
+# Local / alternate publisher keys look like local.ws-tunnel or <publisher>.ws-tunnel.
+# `orca plugin update --all` refreshes every installed plugin. It cannot rename super3kl.orca-tunnel.
 ```
 
-In the **Orca Tunnel** panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the Bearer token, then **Connect**. Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link into rewrite pairing. Toggle **EN / 中文** anytime; run **Diagnose** to compare remote `/health` version against the plugin (`0.3.3`) and verify `GET /api/servers` auth.
+**Migrating from `super3kl.orca-tunnel` (v0.3.3 and earlier).** Do not uninstall first: uninstall deletes that plugin's config directory. `update` cannot rename the plugin in place.
+
+1. Write down the current relay host, server ID, port, language, and update preferences, and confirm you can retrieve the token from a trusted secret store.
+2. Disconnect, turn off auto-connect, then disable the old desktop plugin: `orca plugin disable super3kl.orca-tunnel --environment local`.
+3. Install the new identity: `orca plugin install super3kl/orca-tunnel@v0.3.4 --environment local`, then review the permission prompt yourself.
+4. Re-enter relay host, server ID, and token, restore a non-default port, language, and update-check preferences if needed, then connect and verify Diagnose / pairing.
+5. After the new plugin is stable, decide whether to run `orca plugin uninstall super3kl.orca-tunnel --environment local`.
+
+The same relay host and server ID must not stay online from the old desktop plugin, the new desktop plugin, and a headless bridge at once; a later authenticated bridge replaces the earlier one (close code 4009).
+
+In the **Orca Tunnel** panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the Bearer token, then **Connect**. Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link into rewrite pairing. Toggle **EN / 中文** anytime; run **Diagnose** to compare remote `/health` version against the plugin (`0.3.4`) and verify `GET /api/servers` auth.
 
 Local development load (interactive approval):
 
@@ -236,7 +255,7 @@ Do **not** commit `node_modules/` or `.orca/`.
 
 ## Publish
 
-1. Bump `version` in `orca-plugin.json` (and keep `server/package.json` / bridge `VERSION` in sync).
+1. Bump the desktop plugin `version` in `orca-plugin.json`. Relay and headless bridge versions may stay on an earlier compatible release; v0.3.4 is a desktop identity migration and does not require a matching server bump.
 2. Commit, push, tag `v<version>`.
 3. Add GitHub topic `orca-plugin`.
 4. `orca plugin release-entry . --json` for catalog paste.

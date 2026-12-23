@@ -36,7 +36,16 @@ export type RelayConfig = {
   locale?: Locale
 }
 
-export const PLUGIN_VERSION = '0.3.3'
+export const PLUGIN_VERSION = '0.3.4'
+/** Desktop plugin identity starting with this release. Not the GitHub repo name. */
+export const PLUGIN_ID = 'ws-tunnel'
+/** First desktop version that ships PLUGIN_ID; older tags still use the reserved orca-tunnel id. */
+export const PLUGIN_ID_MIN_VERSION = '0.3.4'
+/**
+ * v0.3.4 is a desktop-only plugin ID migration.
+ * Relay and headless bridge stay on 0.3.3 and remain protocol-compatible.
+ */
+export const MIN_COMPAT_SERVER_VERSION = '0.3.3'
 
 export type UpdatePrefs = { checkUpdates: boolean; ignoredVersion: string | null }
 
@@ -67,6 +76,10 @@ export function isStableVersion(value: unknown): value is string {
 }
 
 export const GITHUB_REPO = 'super3kl/orca-tunnel'
+/** Git install key: `<GITHUB_REPO owner>.<PLUGIN_ID>`. */
+export const PLUGIN_KEY = `${GITHUB_REPO.slice(0, GITHUB_REPO.indexOf('/'))}.${PLUGIN_ID}`
+/** Local folder install key used when the host has not assigned a Git publisher. */
+export const DEFAULT_PLUGIN_KEY = `local.${PLUGIN_ID}`
 
 export function versionLink(item: UpdateVersion): string | undefined {
   if (!isStableVersion(item.version)) return undefined
