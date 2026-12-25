@@ -11,9 +11,10 @@ if (!MOBILE_QR.ok) {
 const MOBILE_QR_EXPIRES_AT = Date.now() + 10 * 60 * 1000
 
 export const github: UpdateView = {
-  currentVersion: PLUGIN_VERSION, latestVersion: '0.3.5', source: 'github',
+  currentVersion: PLUGIN_VERSION, latestVersion: '0.3.6', source: 'github',
   versions: [
-    { version: '0.3.5', kind: 'release', summary: 'Sample release notes' },
+    { version: '0.3.6', kind: 'release', summary: 'Sample release notes' },
+    { version: '0.3.5', kind: 'release' },
     { version: '0.3.4', kind: 'release' },
     { version: '0.3.3', kind: 'release' },
     { version: '0.3.1', kind: 'tag' },
@@ -118,7 +119,7 @@ export default defineCheck({
       autoConnect: false
     },
     requests: {
-      'orcaTunnel.getUpdates': { ...github, checkUpdates: true, ignoredVersion: '0.3.5' },
+      'orcaTunnel.getUpdates': { ...github, checkUpdates: true, ignoredVersion: '0.3.6' },
       'orcaTunnel.fetchFleet': {
         ok: true as const,
         serverTime: NOW,
@@ -224,7 +225,7 @@ export default defineCheck({
   offline: {
     requests: {
       'orcaTunnel.getUpdates': {
-        ...github, source: 'fleet', latestVersion: '0.3.5', stale: true, errorCode: 'updates.timeout'
+        ...github, source: 'fleet', latestVersion: '0.3.6', stale: true, errorCode: 'updates.timeout'
       }
     }
   },
