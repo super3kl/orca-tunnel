@@ -220,7 +220,7 @@ test('orca-plugin.json status bar opens the status panel (not connect)', () => {
   assert.equal(manifest.id, PLUGIN_ID)
   assert.equal(manifest.id, 'ws-tunnel')
   assert.equal(manifest.version, PLUGIN_VERSION)
-  assert.equal(manifest.version, '0.3.4')
+  assert.equal(manifest.version, '0.3.5')
   assert.equal(String(manifest.id).startsWith('orca-'), false)
   assert.equal(manifest.contributes.statusBarItems[0]?.command, 'orca-tunnel.openPanel')
   assert.notEqual(manifest.contributes.statusBarItems[0]?.command, 'orca-tunnel.connect')
@@ -417,13 +417,13 @@ test('orca-tunnel.openPanel does not permanently cache local.ws-tunnel after tra
   }
 })
 
-test('orca-plugin.json desktop id is ws-tunnel at 0.3.4 and is not a reserved orca- prefix', () => {
+test('orca-plugin.json desktop id is ws-tunnel at 0.3.5 and is not a reserved orca- prefix', () => {
   const manifestPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json')
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { id?: string; version?: string }
   assert.equal(manifest.id, PLUGIN_ID)
   assert.equal(manifest.id, 'ws-tunnel')
   assert.equal(manifest.version, PLUGIN_VERSION)
-  assert.equal(manifest.version, '0.3.4')
+  assert.equal(manifest.version, '0.3.5')
   assert.equal(String(manifest.id).startsWith('orca-'), false)
 })
 
@@ -736,7 +736,7 @@ test('thrown plugin open clears cache so the next click lists again', async () =
   }
 })
 
-test('diagnose treats relay 0.3.3 as compatible with desktop 0.3.4 and still warns on 0.3.2', async () => {
+test('diagnose treats relay 0.3.3 as compatible with desktop 0.3.5 and still warns on 0.3.2', async () => {
   async function healthItem(version: string) {
     setWorkerOptions({
       fetchImpl: async (url) => {
@@ -2641,7 +2641,7 @@ test('updates are opt-in; Fleet refreshes are local to this relay and never chec
 })
 
 test('single-flight manual checks and isolated preferences survive reload, restore and newer releases', async () => {
-  let version = '0.3.5'
+  let version = '0.3.6'
   const calls: string[] = []
   const fetchImpl: typeof fetch = async (url, init) => {
     calls.push(JSON.stringify([url, init]))
@@ -2661,7 +2661,7 @@ test('single-flight manual checks and isolated preferences survive reload, resto
     for (const value of [TOKEN, SERVER_ID, 'localhost', 'Authorization', 'Bearer', 'pairing']) {
       assert.ok(calls.every(call => !call.includes(value)))
     }
-    for (const ignoredVersion of ['0.3.0', '0.3.1', '0.3.2', '0.3.3', '0.3.4', '0.3.99', 'v0.3.5', '0.3.5;id']) {
+    for (const ignoredVersion of ['0.3.0', '0.3.1', '0.3.2', '0.3.3', '0.3.4', '0.3.5', '0.3.99', 'v0.3.5', '0.3.5;id']) {
       assert.equal((await worker.request('orcaTunnel.setUpdatePrefs', { ignoredVersion })).ignoredVersion, null)
     }
     await worker.request('orcaTunnel.setUpdatePrefs', { checkUpdates: true, ignoredVersion: version })

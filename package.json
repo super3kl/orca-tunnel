@@ -1,6 +1,6 @@
 {
   "name": "orca-tunnel",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "description": "Orca Tunnel plugin + VPS relay server (dev tooling only at root)",
   "scripts": {
