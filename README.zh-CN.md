@@ -79,6 +79,20 @@ bash deploy/vps/install-vps.sh --upgrade --dry-run
 
 默认：绑定 `127.0.0.1:8787`，安装前缀 `/opt/orca-tunnel`，环境文件 `/etc/orca-tunnel/orca-tunnel.env`（权限 `0600`）。可选参数：`--prefix`、`--bind`、`--port`、`--ref TAG|BRANCH`（升级时用；默认最新 `v*` 标签，否则 `main`）。
 
+中继客户端探活与发送缓冲的可选环境变量如下。非法值回落到默认值。毫秒定时器接受 `0` 或 `1..2147483647`。`ORCA_TUNNEL_CLIENT_HEARTBEAT_MS=0` 关闭客户端心跳探测。`ORCA_TUNNEL_CLIENT_HEARTBEAT_MISSES` 接受 `1..1000`（默认 `2`）；写成 `0`、非法值或超限都会回落到默认值 `2`，并不会关闭回收。`ORCA_TUNNEL_CLIENT_MAX_BUFFERED_BYTES` 接受 `0`（关闭）或 `1..MAX_SAFE_INTEGER`（默认 `33554432`，即 32 MiB）。
+
+每次发送前，若已启用上限，则当已有发送队列积压达到上限（`bufferedAmount >= cap`），或已有积压加待发帧 payload 字节数超过上限（`bufferedAmount + framePayloadBytes > cap`）时，中继回收该客户端。该检查用于防止慢读者无限堆积内存。这是发送前估算：`bufferedAmount` 已包含队列中已有帧头，待发新帧只计入 payload 字节。它不是把新帧头也算进去的任意时刻严格字节硬上限。默认值取 16 MiB 载荷上限的两倍，使连续两帧 8 MiB 这类合法突发不会被当成僵死慢读者。
+
+| 可选中继环境变量 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `ORCA_TUNNEL_CLIENT_HEARTBEAT_MS` | 25000 | `/s/<serverId>` WebSocket ping 探活间隔。接受 `0` 或 `1..2147483647`。`0` 关闭客户端心跳。 |
+| `ORCA_TUNNEL_CLIENT_HEARTBEAT_MISSES` | 2 | 连续未完成客户端探活的次数，达到后回收该会话。接受 `1..1000`。非法值、超限或 `0` 回落到 `2`。 |
+| `ORCA_TUNNEL_CLIENT_MAX_BUFFERED_BYTES` | 33554432 | 启用时，若 `bufferedAmount >= cap` 或 `bufferedAmount + framePayloadBytes > cap` 即回收。接受 `0` 或 `1..MAX_SAFE_INTEGER`。`0` 关闭该上限。 |
+
+客户端 `ping`、`pong` 或任意业务消息都会重置活性。在默认间隔与失败次数下，冻结连接通常约 50–75 秒被回收。`clientCloseGraceMs` 是 `createRelayServer()` 的编程选项，不是环境变量。默认 `1000`，接受 `0` 或 `1..2147483647`；`0` 表示立即强制终止。`serverId` 应使用非敏感机器名。
+
+中继日志现已包含脱敏的 `/s/<serverId>` `client opened`、`client rejected` 与 `client closed` 记录。`client opened` 与 `client rejected` 仅输出握手或拒绝摘要。`firstClientMsgMs`、`firstBridgeMsgMs`、帧数与字节数汇总在 `client closed` 日志行中输出。日志记录已登记的 `serverId`（目标不是在线桥时记为 `unregistered` / `invalid`）、短连接 ID 和关闭原因，不记录凭据、客户端 IP、查询串或消息内容，便于排查移动端恢复慢与僵尸会话。
+
 将 DNS + TLS 指向主机（Caddy 示例）：
 
 ```caddy

@@ -79,6 +79,20 @@ bash deploy/vps/install-vps.sh --upgrade --dry-run
 
 Defaults: bind `127.0.0.1:8787`, prefix `/opt/orca-tunnel`, env file `/etc/orca-tunnel/orca-tunnel.env` (`0600`). Optional flags: `--prefix`, `--bind`, `--port`, `--ref TAG|BRANCH` (upgrade; defaults to newest `v*` tag, else `main`).
 
+Optional relay client liveness and buffer limits. Invalid values fall back to the defaults. Millisecond timers accept `0` or `1..2147483647`. `ORCA_TUNNEL_CLIENT_HEARTBEAT_MS=0` disables client heartbeat probes. `ORCA_TUNNEL_CLIENT_HEARTBEAT_MISSES` accepts `1..1000` (default `2`); `0`, illegal, or out-of-range values fall back to `2` and do not disable reclaim. `ORCA_TUNNEL_CLIENT_MAX_BUFFERED_BYTES` accepts `0` (disabled) or `1..MAX_SAFE_INTEGER` (default `33554432`, 32 MiB).
+
+Before each send, when the cap is enabled, the relay reclaims the client if the existing send-queue backlog has already reached the cap (`bufferedAmount >= cap`), or if that backlog plus the pending frame payload byte count exceeds the cap (`bufferedAmount + framePayloadBytes > cap`). That check keeps a slow reader from accumulating unbounded memory. It is a send-time estimate: `bufferedAmount` already includes framing already in the queue, while the candidate frame is counted as payload bytes only. It is not a strict any-instant hard byte cap that also includes the new frame header. The default is twice the default 16 MiB payload so a legal burst such as two 8 MiB frames is not treated as a stuck reader.
+
+| Optional relay environment variable | Default | Meaning |
+| --- | ---: | --- |
+| `ORCA_TUNNEL_CLIENT_HEARTBEAT_MS` | 25000 | Interval for `/s/<serverId>` WebSocket ping probes. Accepts `0` or `1..2147483647`. `0` turns client heartbeat off. |
+| `ORCA_TUNNEL_CLIENT_HEARTBEAT_MISSES` | 2 | Consecutive missed client probes before that session is reclaimed. Accepts `1..1000`. Illegal or out-of-range values, including `0`, fall back to `2`. |
+| `ORCA_TUNNEL_CLIENT_MAX_BUFFERED_BYTES` | 33554432 | When enabled, reclaim if `bufferedAmount >= cap` or `bufferedAmount + framePayloadBytes > cap`. Accepts `0` or `1..MAX_SAFE_INTEGER`. `0` turns the cap off. |
+
+A client `ping`, `pong`, or any business message resets liveness. With the default interval and miss count, a frozen connection is usually reclaimed in about 50–75 seconds. `clientCloseGraceMs` is a programmatic `createRelayServer()` option, not an environment variable. It defaults to `1000` and accepts `0` or `1..2147483647`; `0` means terminate immediately. Use a non-sensitive machine name for `serverId`.
+
+Relay logs now include redacted `/s/<serverId>` `client opened`, `client rejected`, and `client closed` lines. `client opened` and `client rejected` are handshake or reject summaries. `firstClientMsgMs`, `firstBridgeMsgMs`, frame counts, and byte counts are written on the `client closed` line. Logs record a registered `serverId` (or `unregistered` / `invalid` when the target is not a live bridge), a short connection id, and close reason, and they omit credentials, client IPs, query strings, and message payloads. These lines help diagnose slow mobile resume and leftover zombie sessions.
+
 Point DNS + TLS at the host (Caddy example):
 
 ```caddy
