@@ -36,16 +36,15 @@ export type RelayConfig = {
   locale?: Locale
 }
 
-export const PLUGIN_VERSION = '0.3.5'
-/** Desktop plugin identity starting with this release. Not the GitHub repo name. */
+export const PLUGIN_VERSION = '0.3.6'
+/** Desktop plugin identity since v0.3.4. Not the GitHub repo name. */
 export const PLUGIN_ID = 'ws-tunnel'
 /** First desktop version that ships PLUGIN_ID; older tags still use the reserved orca-tunnel id. */
 export const PLUGIN_ID_MIN_VERSION = '0.3.4'
 /**
  * Diagnose and headless compatibility baseline.
- * v0.3.4 remains the desktop-only identity release; v0.3.5 aligns relay and
- * headless bridge versions. Protocol stays compatible with 0.3.3–0.3.5, so
- * diagnose treats a 0.3.3 relay as compatible and does not force an upgrade.
+ * Wire protocol v1 still supports a 0.3.3 relay. This floor is independent
+ * of the desktop plugin ID migration and the current release version.
  */
 export const MIN_COMPAT_SERVER_VERSION = '0.3.3'
 
