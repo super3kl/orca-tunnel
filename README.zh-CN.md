@@ -15,6 +15,14 @@
 - **无头 Linux 桥接** — `deploy/bridge/install-bridge.sh` + `bridge-daemon.mjs`，无需 Orca 桌面端
 - **VPS 一键升级** — `install-vps.sh --upgrade` 保留 `/etc/orca-tunnel/orca-tunnel.env`，刷新代码、重启单元并探测 `/health`
 
+## v0.3.7 更新内容
+
+- **桌面面板一屏掌握连接状态** — 紧凑的顶部主控条 `HeroBar` 在每个页签都显示连接状态、中继、延迟、会话数和桥接控制按钮。单行横幅仅在需要时出现，可直接跳转到配置、诊断或可用更新。
+- **四个页签，减少上下滚动** — 在「总览」查看在线节点，在「配对」生成二维码，在「配置」管理凭据和更新，在「诊断」运行检查、查看日志。面板只渲染当前页签的内容，并记住上次选择的页签。
+- **模块化与明暗主题** — 主控条、页签和共享状态已拆分到 `src/panel/`。简体中文和英文的 294 个文案键完全一致。使用 Orca 1.4.319 测试加载器分别以浅色和深色主题挂载全部 8 个面板场景，16 组均无警告、错误或 `Unsupported` 元素。
+- **安全边界不变** — 保留 v0.3.6 的安全措施，包括令牌与中继来源绑定、配对码过期检查、显示降级命令前确认。插件 ID `ws-tunnel` 和权限不变。
+- **只需更新桌面插件** — 中继与无头桥接行为不变，线协议仍为 v1，与 v0.3.1–v0.3.6 完全兼容。本机回环测试中的 56 种中继与桥接组合均通过注册、文本与二进制消息往返和正常关闭检查。现有 v0.3.5 / v0.3.6 中继和 v0.3.1–v0.3.6 无头桥接均无需升级。
+
 ## v0.3.6 更新内容
 
 - **桌面凭据隔离** — 令牌绑定到中继的源（origin，由协议、主机和有效端口组成）。切换到其他源时需提供新目标的令牌。清除令牌会立即停止桥接，即使上一次保存尚未完成。活动桥接使用同一次保存生效的中继地址、`serverId` 和令牌。
@@ -143,7 +151,7 @@ orca.example.com {
 
 ```sh
 # 全新 Git 安装当前桌面插件（v0.3.4 起使用的身份）
-orca plugin install super3kl/orca-tunnel@v0.3.6 --environment local
+orca plugin install super3kl/orca-tunnel@v0.3.7 --environment local
 
 # 已安装 super3kl.ws-tunnel 后的原地更新
 orca plugin update super3kl.ws-tunnel --environment local
@@ -152,19 +160,21 @@ orca plugin list --environment local
 # `orca plugin update --all` 会更新本机全部已安装插件，但不能把 super3kl.orca-tunnel 改名。
 ```
 
+`update` 跟随安装来源。按版本标签安装时会更新到最新版本标签，按分支安装时会跟随该分支，固定到提交时会保留原提交。首次安装需要审批。若 Orca 提示审批，请先核对来源和权限，再执行它给出的命令。
+
 **从 `super3kl.orca-tunnel`（v0.3.3 及更早）迁移。** 不要先卸载：卸载会删除该插件的配置目录。`update` 不能原地改名。
 
 1. 记下当前中继地址、serverId、端口、语言和更新偏好，并确认能从可信凭据处重新取得 token。
 2. 断开连接、关闭自动连接，然后禁用旧桌面插件：`orca plugin disable super3kl.orca-tunnel --environment local`。
-3. 运行 `orca plugin install super3kl/orca-tunnel@v0.3.6 --environment local` 安装新身份，并自行审核权限提示。
+3. 运行 `orca plugin install super3kl/orca-tunnel@v0.3.7 --environment local` 安装新身份，并自行审核权限提示。
 4. 重新填写中继地址、serverId 和 token，并按需恢复非默认端口、语言和更新检查偏好，连接后核对 Diagnose / 配对。
 5. 确认新插件稳定后，再决定是否执行 `orca plugin uninstall super3kl.orca-tunnel --environment local`。
 
 同一中继、同一 serverId 不要让旧桌面插件、新桌面插件与无头桥接同时在线；后接入的已认证桥会顶替先接入的会话（关闭码 4009）。
 
-在 **Orca Tunnel** 面板中填写 **Relay host** 和每机唯一的 **Server ID**，保存该中继的令牌，然后点 **Connect**。升级时若无法确认旧令牌属于已保存的中继，请核对主机后重新输入令牌。
+打开 **Orca Tunnel** → **配置**，填写「中继主机」「认证令牌」和每台机器唯一的「节点 ID」，点击「保存配置」，再点击顶部的「连接」。升级时若无法确认旧令牌属于已保存的中继，请核对主机后重新输入令牌。
 
-可用 **Generate Desktop / Mobile** 生成配对链接、扫描二维码，或粘贴 `orca://pair?code=…` 链接改写配对。可随时切换 **EN / 中文**。点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.6`），并验证 `GET /api/servers` 鉴权。中继 `0.3.3` 及以上版本均视为兼容。
+在「配对」页签生成桌面端或移动端配对码、扫描移动端二维码，或粘贴已有的配对链接进行转换。可在顶部切换 **EN / 中文**。在「诊断」页签点击「开始诊断」，即可对比中继 `/health` 版本与插件版本（`0.3.7`），并验证 `GET /api/servers` 鉴权。版本检查仍将 `0.3.3` 及以上中继视为兼容。
 
 本地开发加载（交互式审批）：
 

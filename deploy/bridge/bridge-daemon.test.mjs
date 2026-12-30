@@ -307,7 +307,7 @@ test('native WebSocket factory: text+binary echo through relay with early frames
   }
   assert.ok(meta)
   assert.equal(meta.mode, 'headless')
-  assert.equal(meta.version, '0.3.6')
+  assert.equal(meta.version, '0.3.7')
 
   const client = await openWs(`ws://${addr.host}:${addr.port}/s/${SERVER_ID}`)
   // Send text immediately (may arrive as early frame before local open)

@@ -231,17 +231,17 @@ test('update controls are independent, bilingual, and require confirmation to di
     assert.equal(view.find({ type: 'Select' }), null)
     await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
     assert.ok(view.find({ text: 'Sample release notes' }))
-    assert.equal(view.find({ type: 'Link' })?.props.href, 'https://github.com/super3kl/orca-tunnel/releases/tag/v0.3.7')
-    await view.press({ text: 'Ignore v0.3.7' })
+    assert.equal(view.find({ type: 'Link' })?.props.href, 'https://github.com/super3kl/orca-tunnel/releases/tag/v0.3.8')
+    await view.press({ text: 'Ignore v0.3.8' })
     await view.press({ text: 'Check for updates' })
     assert.equal(checks, 1)
-    assert.ok(view.find({ text: 'Ignored v0.3.7' }))
+    assert.ok(view.find({ text: 'Ignored v0.3.8' }))
     await view.press({ text: '中文' })
     assert.ok(view.find({ label: '自动检查更新' }))
     assert.equal(view.valueOf({ label: '节点 ID' }), 'draft')
     await view.press({ text: '恢复提醒' })
     assert.equal(data.ignoredVersion, null)
-    assert.ok(view.find({ text: '忽略此版本 v0.3.7' }))
+    assert.ok(view.find({ text: '忽略此版本 v0.3.8' }))
     await view.select({ label: '目标版本' }, '0.3.1')
     assert.ok(view.find({ text: '仅标签（无发布说明）' }))
     assert.equal(view.find({ type: 'Link' })?.props.href, 'https://github.com/super3kl/orca-tunnel/tree/v0.3.1')
@@ -253,7 +253,7 @@ test('update controls are independent, bilingual, and require confirmation to di
     assert.equal(view.find({ label: /跟随安装来源/ }), null)
     assert.ok(view.find({ text: /低于 v0\.3\.4 的历史版本使用旧插件 ID/ }))
     assert.ok(view.find({ text: /⌘C \/ Ctrl\+C/ }))
-    await view.select({ label: '目标版本' }, '0.3.7')
+    await view.select({ label: '目标版本' }, '0.3.8')
     await view.select({ label: '目标版本' }, '0.3.0')
     assert.equal(view.find({ text: '已了解风险，显示降级命令' }), null)
     assert.ok(view.find({ text: /低于 v0\.3\.4 的历史版本使用旧插件 ID/ }))
@@ -291,7 +291,7 @@ test('Fleet compares the selected GitHub target and gates read-only instructions
   const view = await mount(panel, { host, locale: 'en' })
   const manage = (i: number) => view.toggle(view.findAll({ type: 'Collapsible', label: 'Manage / upgrade guide' })[i]!)
   try {
-    assert.equal(view.find({ text: '0.3.0 → 0.3.7' })?.props.tone, 'warning')
+    assert.equal(view.find({ text: '0.3.0 → 0.3.8' })?.props.tone, 'warning')
     assert.equal(view.findAll({ type: 'Badge', text: 'Unknown version' }).length, 2)
     assert.equal(view.find({ text: 'v0.4.0' })?.props.tone, 'neutral')
     await manage(4)
@@ -388,15 +388,15 @@ test('desktop upgrade guide renders super3kl.ws-tunnel commands for targets at o
   try {
     await openTab(view, 'settings')
     await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
-    await view.select({ label: 'Target version' }, '0.3.7')
+    await view.select({ label: 'Target version' }, '0.3.8')
     assert.equal(view.valueOf({ label: 'Check the local installation' }), 'orca plugin list --environment local --json')
     assert.equal(view.valueOf({ label: /Follow installed/ }), 'orca plugin update super3kl.ws-tunnel --environment local')
-    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.7 --environment local')
+    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.8 --environment local')
     assert.equal(view.find({ text: /Versions below v0\.3\.4 use the previous plugin ID/ }), null)
-    await view.select({ label: 'Target version' }, '0.3.6')
-    assert.equal(view.find({ type: 'Callout', text: /Downgrade to v0\.3\.6/ }), null)
+    await view.select({ label: 'Target version' }, '0.3.7')
+    assert.equal(view.find({ type: 'Callout', text: /Downgrade to v0\.3\.7/ }), null)
     assert.equal(view.valueOf({ label: /Follow installed/ }), 'orca plugin update super3kl.ws-tunnel --environment local')
-    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.6 --environment local')
+    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.7 --environment local')
     await view.select({ label: 'Target version' }, '0.3.4')
     assert.ok(view.find({ type: 'Callout', text: /Downgrade to v0\.3\.4/ }))
     await view.press({ text: 'I understand — show downgrade commands' })
@@ -435,12 +435,12 @@ test('Fleet plugin nodes below 0.3.4 migrate instead of updating across plugin I
     assert.ok(view.find({ text: /Do not run update/ }))
     await openTab(view, 'settings')
     await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
-    await view.select({ label: 'Target version' }, '0.3.6')
+    await view.select({ label: 'Target version' }, '0.3.7')
     await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
     await openTab(view, 'overview')
     await manage(1)
     assert.equal(view.valueOf({ label: /Follow installed/ }), 'orca plugin update super3kl.ws-tunnel --environment local')
-    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.6 --environment local')
+    assert.equal(view.valueOf({ label: /Install this Git tag/ }), 'orca plugin install super3kl/orca-tunnel@v0.3.7 --environment local')
     assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()
@@ -490,16 +490,16 @@ test('Fleet inference and stale GitHub notes never generate installation command
   } })
   const view = await mount(panel, { host, locale: 'en' })
   try {
-    assert.ok(view.find({ text: '0.3.0 → 0.3.7' }))
+    assert.ok(view.find({ text: '0.3.0 → 0.3.8' }))
     await view.toggle(view.findAll({ type: 'Collapsible', label: 'Manage / upgrade guide' })[0]!)
     assert.equal(view.find({ label: /Install this Git tag/ }), null)
     await openTab(view, 'settings')
-    assert.ok(view.find({ text: /Fleet highest: v0.3.7/ }))
+    assert.ok(view.find({ text: /Fleet highest: v0.3.8/ }))
     assert.ok(view.find({ text: /Expired GitHub cache/ }))
     await view.toggle({ type: 'Collapsible', label: 'Versions and instructions' })
     assert.ok(view.find({ text: 'Sample release notes' }))
     assert.equal(view.find({ label: /Install this Git tag/ }), null)
-    assert.equal(view.find({ text: 'Ignore v0.3.7' }), null)
+    assert.equal(view.find({ text: 'Ignore v0.3.8' }), null)
     assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()
@@ -542,7 +542,7 @@ test('P1-4: failed retry refresh neither locks the button nor keeps expired desk
       assert.ok(view.find({ text: /Expired GitHub cache/ }))
       await openTab(view, 'overview')
       assert.equal(view.find(command), null)
-      assert.equal(view.find({ text: /0.3.0 → 0.3.7/ }), null)
+      assert.equal(view.find({ text: /0.3.0 → 0.3.8/ }), null)
       assert.deepEqual(view.errors, [])
     } finally {
       await view.unmount()
@@ -1875,14 +1875,14 @@ test('tabbed single-screen layout: default routing, lazy tab rendering, and bann
       'orcaTunnel.diagnose': (): DiagnoseResult => ({
         ok: true,
         checkedAt: NOW,
-        pluginVersion: '0.3.6',
+        pluginVersion: '0.3.7',
         items: [
           { id: 'config', status: 'ok', messageCode: 'diagnose.configOk' },
           {
             id: 'health',
             status: 'ok',
             messageCode: 'diagnose.healthOk',
-            messageParams: { remote: '0.3.6', local: '0.3.6' },
+            messageParams: { remote: '0.3.7', local: '0.3.7' },
             latencyMs: 14
           },
           { id: 'auth', status: 'warn', messageCode: 'diagnose.authLegacy' },
@@ -2373,7 +2373,7 @@ test('P1-3 & P2-5: update shortcuts reset downgrade confirmation to latest and h
   try {
     await view.settled()
     assert.ok(view.find({ text: 'View update' }))
-    assert.ok(view.find({ text: '→ v0.3.7' }))
+    assert.ok(view.find({ text: '→ v0.3.8' }))
 
     // Confirm a downgrade to 0.3.4 in Settings
     await openTab(view, 'settings')
@@ -2385,15 +2385,15 @@ test('P1-3 & P2-5: update shortcuts reset downgrade confirmation to latest and h
       'orca plugin install super3kl/orca-tunnel@v0.3.4 --environment local'
     )
 
-    // Entry 1: Hero "View update" switches back to 0.3.7 and clears downgrade confirmation
+    // Entry 1: Hero "View update" switches back to 0.3.8 and clears downgrade confirmation
     await openTab(view, 'overview')
     await view.press({ text: 'View update' })
     await view.settled()
     assert.equal(view.valueOf({ type: 'Tabs' }), 'settings')
-    assert.equal(view.valueOf({ label: 'Target version' }), '0.3.7')
+    assert.equal(view.valueOf({ label: 'Target version' }), '0.3.8')
     assert.equal(
       view.valueOf({ label: /Install this Git tag/ }),
-      'orca plugin install super3kl/orca-tunnel@v0.3.7 --environment local'
+      'orca plugin install super3kl/orca-tunnel@v0.3.8 --environment local'
     )
 
     // Re-selecting 0.3.4 must require fresh downgrade confirmation again
@@ -2401,24 +2401,24 @@ test('P1-3 & P2-5: update shortcuts reset downgrade confirmation to latest and h
     assert.ok(view.find({ text: 'I understand — show downgrade commands' }))
     await view.press({ text: 'I understand — show downgrade commands' })
 
-    // Entry 2: Overview "→ v0.3.7" shortcut also switches to 0.3.7 and clears downgrade confirmation
+    // Entry 2: Overview "→ v0.3.8" shortcut also switches to 0.3.8 and clears downgrade confirmation
     await openTab(view, 'overview')
-    await view.press({ text: '→ v0.3.7' })
+    await view.press({ text: '→ v0.3.8' })
     await view.settled()
     assert.equal(view.valueOf({ type: 'Tabs' }), 'settings')
-    assert.equal(view.valueOf({ label: 'Target version' }), '0.3.7')
+    assert.equal(view.valueOf({ label: 'Target version' }), '0.3.8')
     assert.equal(
       view.valueOf({ label: /Install this Git tag/ }),
-      'orca plugin install super3kl/orca-tunnel@v0.3.7 --environment local'
+      'orca plugin install super3kl/orca-tunnel@v0.3.8 --environment local'
     )
 
-    // P2-5: Ignoring 0.3.7 hides both Hero banner and Overview shortcut while keeping Restore in Settings
-    await view.press({ text: 'Ignore v0.3.7' })
+    // P2-5: Ignoring 0.3.8 hides both Hero banner and Overview shortcut while keeping Restore in Settings
+    await view.press({ text: 'Ignore v0.3.8' })
     await view.settled()
     assert.ok(view.find({ text: 'Restore reminders' }))
     await openTab(view, 'overview')
     assert.equal(view.find({ text: 'View update' }), null)
-    assert.equal(view.find({ text: '→ v0.3.7' }), null)
+    assert.equal(view.find({ text: '→ v0.3.8' }), null)
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.warnings, [])
   } finally {

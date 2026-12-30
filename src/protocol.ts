@@ -36,7 +36,7 @@ export type RelayConfig = {
   locale?: Locale
 }
 
-export const PLUGIN_VERSION = '0.3.6'
+export const PLUGIN_VERSION = '0.3.7'
 /** Desktop plugin identity since v0.3.4. Not the GitHub repo name. */
 export const PLUGIN_ID = 'ws-tunnel'
 /** First desktop version that ships PLUGIN_ID; older tags still use the reserved orca-tunnel id. */
