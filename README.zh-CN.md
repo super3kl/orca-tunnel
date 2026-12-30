@@ -15,6 +15,15 @@
 - **无头 Linux 桥接** — `deploy/bridge/install-bridge.sh` + `bridge-daemon.mjs`，无需 Orca 桌面端
 - **VPS 一键升级** — `install-vps.sh --upgrade` 保留 `/etc/orca-tunnel/orca-tunnel.env`，刷新代码、重启单元并探测 `/health`
 
+## v0.3.6 更新内容
+
+- **桌面凭据隔离** — 令牌绑定到中继的源（origin，由协议、主机和有效端口组成）。切换到其他源时需提供新目标的令牌。清除令牌会立即停止桥接，即使上一次保存尚未完成。活动桥接使用同一次保存生效的中继地址、`serverId` 和令牌。
+- **延迟测速** — 并发的手动 `ping` 共用一次探测，已有心跳探测时可直接复用。下一次周期心跳不会覆盖这次探测。面板测速超时会清空延迟读数，连接的心跳超时期限保持不变。
+- **无头桥接重连** — 认证失败（`4001`）或同一 `serverId` 被其他桥接接替（`4009`）时，桥接会记录告警，分别随机等待 60–300 秒或 60–180 秒再重连，减少反复抢占。认证后连接稳定至少 30 秒，常规重试计数才会归零。
+- **中继参数校验** — 五项已有数值环境变量增加严格的整数范围校验。非法值触发告警并回落到默认值，载荷上限与线协议的 16 MiB 保持一致。
+- **部署与 CI** — `install-vps.sh --upgrade` 在准备升级前和切换目录前各检查一次，拒绝不安全或混装的目录。Linux 无头桥接的 systemd 单元现采用 15 项最小权限设置，包括动态用户和只读安装目录。中继初装与 Docker 构建统一使用 `npm ci`。CI 在 Node.js 22 和 24 上检查 8 处版本一致性，根包显式声明 ESM，消除 Node 24 的模块类型告警。
+- **兼容性** — 线协议保持 v1，插件 ID `ws-tunnel` 和权限不变。v0.3.1 无头桥接可继续连接新版中继，桌面插件仍兼容 v0.3.3 及以上中继，各组件可分步升级。
+
 ## v0.3.5 新增
 
 - **中继客户端心跳回收** — 公网中继对 `/s/<serverId>` 客户端 WebSocket 做探活（默认 25 秒 × 连续 2 次未响应），只摘除该僵尸会话。冻结连接默认约 50–75 秒被摘除，中继随即通知仍在线的原桥接释放对应本地连接，再给客户端 WebSocket 默认 1 秒的关闭宽限期。健康客户端会话与桥接本身不受影响。
@@ -94,6 +103,16 @@ sudo bash deploy/vps/install-vps.sh --upgrade
 
 默认：绑定 `127.0.0.1:8787`，安装前缀 `/opt/orca-tunnel`，环境文件 `/etc/orca-tunnel/orca-tunnel.env`（权限 `0600`）。可选参数：`--prefix`、`--bind`、`--port`、`--ref TAG|BRANCH`（升级时用；默认最新 `v*` 标签，否则 `main`）。
 
+中继按下表校验十进制整数，范围包含两端。配置非法时，告警会列出变量名、范围和默认值，不输出原始输入。
+
+| 中继环境变量 | 默认值 | 有效范围 |
+| --- | ---: | ---: |
+| `ORCA_TUNNEL_PORT` | 8787 | 1–65535 |
+| `ORCA_TUNNEL_MAX_CONNECTIONS_PER_SERVER` | 32 | 1–4096 |
+| `ORCA_TUNNEL_MAX_PAYLOAD_BYTES` | 16777216 | 1024–16777216 |
+| `ORCA_TUNNEL_AUTH_TIMEOUT_MS` | 5000 | 100–2147483647 |
+| `ORCA_TUNNEL_HEARTBEAT_MS` | 20000 | 1000–2147483647 |
+
 中继客户端探活与发送缓冲的可选环境变量如下。非法值回落到默认值。毫秒定时器接受 `0` 或 `1..2147483647`。`ORCA_TUNNEL_CLIENT_HEARTBEAT_MS=0` 关闭客户端心跳探测。`ORCA_TUNNEL_CLIENT_HEARTBEAT_MISSES` 接受 `1..1000`（默认 `2`）；写成 `0`、非法值或超限都会回落到默认值 `2`，并不会关闭回收。`ORCA_TUNNEL_CLIENT_MAX_BUFFERED_BYTES` 接受 `0`（关闭）或 `1..MAX_SAFE_INTEGER`（默认 `33554432`，即 32 MiB）。
 
 每次发送前，若已启用上限，则当已有发送队列积压达到上限（`bufferedAmount >= cap`），或已有积压加待发帧 payload 字节数超过上限（`bufferedAmount + framePayloadBytes > cap`）时，中继回收该客户端。该检查用于防止慢读者无限堆积内存。这是发送前估算：`bufferedAmount` 已包含队列中已有帧头，待发新帧只计入 payload 字节。它不是把新帧头也算进去的任意时刻严格字节硬上限。默认值取 16 MiB 载荷上限的两倍，使连续两帧 8 MiB 这类合法突发不会被当成僵死慢读者。
@@ -124,7 +143,7 @@ orca.example.com {
 
 ```sh
 # 全新 Git 安装当前桌面插件（v0.3.4 起使用的身份）
-orca plugin install super3kl/orca-tunnel@v0.3.5 --environment local
+orca plugin install super3kl/orca-tunnel@v0.3.6 --environment local
 
 # 已安装 super3kl.ws-tunnel 后的原地更新
 orca plugin update super3kl.ws-tunnel --environment local
@@ -137,13 +156,15 @@ orca plugin list --environment local
 
 1. 记下当前中继地址、serverId、端口、语言和更新偏好，并确认能从可信凭据处重新取得 token。
 2. 断开连接、关闭自动连接，然后禁用旧桌面插件：`orca plugin disable super3kl.orca-tunnel --environment local`。
-3. 安装新身份：`orca plugin install super3kl/orca-tunnel@v0.3.5 --environment local`，并自行审核权限提示。
+3. 运行 `orca plugin install super3kl/orca-tunnel@v0.3.6 --environment local` 安装新身份，并自行审核权限提示。
 4. 重新填写中继地址、serverId 和 token，并按需恢复非默认端口、语言和更新检查偏好，连接后核对 Diagnose / 配对。
 5. 确认新插件稳定后，再决定是否执行 `orca plugin uninstall super3kl.orca-tunnel --environment local`。
 
 同一中继、同一 serverId 不要让旧桌面插件、新桌面插件与无头桥接同时在线；后接入的已认证桥会顶替先接入的会话（关闭码 4009）。
 
-在 **Orca Tunnel** 面板中：填写 **Relay host**（如 `orca.example.com`）、**Server ID**（每机唯一）、保存 Bearer token，然后点 **Connect**。可用 **Generate Desktop / Mobile**、扫描 QR，或将 `orca://pair?code=…` 粘贴到改写配对。随时切换 **EN / 中文**；点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.5`），并验证 `GET /api/servers` 鉴权。Diagnose 将中继 `0.3.3` 及之后版本视为与本插件兼容。
+在 **Orca Tunnel** 面板中填写 **Relay host** 和每机唯一的 **Server ID**，保存该中继的令牌，然后点 **Connect**。升级时若无法确认旧令牌属于已保存的中继，请核对主机后重新输入令牌。
+
+可用 **Generate Desktop / Mobile** 生成配对链接、扫描二维码，或粘贴 `orca://pair?code=…` 链接改写配对。可随时切换 **EN / 中文**。点 **Diagnose** 对比远端 `/health` 版本与插件版本（`0.3.6`），并验证 `GET /api/servers` 鉴权。中继 `0.3.3` 及以上版本均视为兼容。
 
 本地开发加载（交互式审批）：
 
@@ -284,7 +305,7 @@ node --check deploy/bridge/upgrade-bridge-probe.mjs
 
 ## 发布
 
-1. 将 `orca-plugin.json`、`src/protocol.ts`、根 `package.json`、`server/package.json`、中继 `VERSION`、无头 `VERSION` 以及 VPS 安装器 / Compose 默认版本统一升到新发行号。v0.3.5 对齐上述组件；v0.3.4 仍是首个 `ws-tunnel` 桌面身份版本。
+1. 同步更新 `orca-plugin.json`、`src/protocol.ts`、两份包清单及其锁文件、中继与无头桥接的 `VERSION`、VPS 安装器与 Compose 默认版本，运行 `node scripts/check-versions.mjs --test`。兼容下限与 v0.3.4 插件 ID 迁移分界独立于发行号。
 2. 提交、推送、打标签 `v<version>`。
 3. 添加 GitHub topic `orca-plugin`。
 4. `orca plugin release-entry . --json` 生成目录粘贴条目。

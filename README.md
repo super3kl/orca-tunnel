@@ -15,6 +15,15 @@ Self-hosted WebSocket tunnel/relay for [Orca](https://github.com/stablyai/orca) 
 - **Headless Linux bridge** — `deploy/bridge/install-bridge.sh` + `bridge-daemon.mjs` for nodes without the Orca desktop app
 - **One-command VPS upgrade** — `install-vps.sh --upgrade` preserves `/etc/orca-tunnel/orca-tunnel.env`, refreshes code, restarts the unit, and probes `/health`
 
+## What's new in v0.3.6
+
+- **Desktop credentials** — Tokens are bound to the relay origin (scheme, host and effective port). Switching origins requires a token for the new relay. Clearing the token stops the bridge immediately, even while a save is pending. The active bridge uses the saved relay, `serverId` and token together.
+- **Latency checks** — Concurrent manual pings share one probe, including a heartbeat already in flight. The next heartbeat cannot overwrite it. A timeout in the panel clears the latency reading without changing the connection’s heartbeat deadline.
+- **Headless reconnects** — The bridge logs a warning and waits a randomized 60–300 seconds after authentication fails (`4001`) or 60–180 seconds after another bridge takes over the same `serverId` (`4009`). This slows repeated takeovers. The ordinary retry counter resets after at least 30 seconds of authenticated uptime.
+- **Relay limits** — The relay now checks integer ranges for five existing environment variables. Invalid values trigger a warning and fall back to defaults. The payload limit cannot exceed the wire protocol’s 16 MiB ceiling.
+- **Deployment and CI** — `install-vps.sh --upgrade` rejects unsafe or mixed directories before staging and checks again just before the swap. The Linux bridge systemd unit now uses 15 hardening directives, including a dynamic user and read-only installation files. Both fresh relay installs and Docker builds use `npm ci`. CI checks eight release versions on Node.js 22 and 24. The root package declares ESM to avoid the Node 24 module-type warning.
+- **Compatibility** — Wire protocol v1, the `ws-tunnel` plugin ID and permissions are unchanged. A v0.3.1 headless bridge can keep running with the new relay, and the desktop plugin remains compatible with v0.3.3+ relays. You can upgrade the components separately.
+
 ## What's new in v0.3.5
 
 - **Relay client heartbeat reclaim** — The public relay now probes `/s/<serverId>` client WebSockets (default 25s × 2 missed probes) and reclaims only the zombie session. A frozen session is normally reclaimed in about 50–75 seconds. The relay immediately notifies the connected bridge, then allows the client WebSocket up to one second to close by default. Healthy client sessions and the bridge itself stay up.
@@ -94,6 +103,16 @@ sudo bash deploy/vps/install-vps.sh --upgrade
 
 Defaults: bind `127.0.0.1:8787`, prefix `/opt/orca-tunnel`, env file `/etc/orca-tunnel/orca-tunnel.env` (`0600`). Optional flags: `--prefix`, `--bind`, `--port`, `--ref TAG|BRANCH` (upgrade; defaults to newest `v*` tag, else `main`).
 
+The relay accepts decimal integers in these inclusive ranges. For invalid settings it logs the variable name, range and default without printing the input value.
+
+| Relay environment variable | Default | Valid range |
+| --- | ---: | ---: |
+| `ORCA_TUNNEL_PORT` | 8787 | 1–65535 |
+| `ORCA_TUNNEL_MAX_CONNECTIONS_PER_SERVER` | 32 | 1–4096 |
+| `ORCA_TUNNEL_MAX_PAYLOAD_BYTES` | 16777216 | 1024–16777216 |
+| `ORCA_TUNNEL_AUTH_TIMEOUT_MS` | 5000 | 100–2147483647 |
+| `ORCA_TUNNEL_HEARTBEAT_MS` | 20000 | 1000–2147483647 |
+
 Optional relay client liveness and buffer limits. Invalid values fall back to the defaults. Millisecond timers accept `0` or `1..2147483647`. `ORCA_TUNNEL_CLIENT_HEARTBEAT_MS=0` disables client heartbeat probes. `ORCA_TUNNEL_CLIENT_HEARTBEAT_MISSES` accepts `1..1000` (default `2`); `0`, illegal, or out-of-range values fall back to `2` and do not disable reclaim. `ORCA_TUNNEL_CLIENT_MAX_BUFFERED_BYTES` accepts `0` (disabled) or `1..MAX_SAFE_INTEGER` (default `33554432`, 32 MiB).
 
 Before each send, when the cap is enabled, the relay reclaims the client if the existing send-queue backlog has already reached the cap (`bufferedAmount >= cap`), or if that backlog plus the pending frame payload byte count exceeds the cap (`bufferedAmount + framePayloadBytes > cap`). That check keeps a slow reader from accumulating unbounded memory. It is a send-time estimate: `bufferedAmount` already includes framing already in the queue, while the candidate frame is counted as payload bytes only. It is not a strict any-instant hard byte cap that also includes the new frame header. The default is twice the default 16 MiB payload so a legal burst such as two 8 MiB frames is not treated as a stuck reader.
@@ -124,7 +143,7 @@ This plugin is installed from GitHub, not from the official Orca catalog. The in
 
 ```sh
 # Fresh Git install of the current desktop plugin (identity introduced in v0.3.4)
-orca plugin install super3kl/orca-tunnel@v0.3.5 --environment local
+orca plugin install super3kl/orca-tunnel@v0.3.6 --environment local
 
 # Later in-place updates of an existing super3kl.ws-tunnel install
 orca plugin update super3kl.ws-tunnel --environment local
@@ -137,13 +156,15 @@ orca plugin list --environment local
 
 1. Write down the current relay host, server ID, port, language, and update preferences, and confirm you can retrieve the token from a trusted secret store.
 2. Disconnect, turn off auto-connect, then disable the old desktop plugin: `orca plugin disable super3kl.orca-tunnel --environment local`.
-3. Install the new identity: `orca plugin install super3kl/orca-tunnel@v0.3.5 --environment local`, then review the permission prompt yourself.
+3. Run `orca plugin install super3kl/orca-tunnel@v0.3.6 --environment local` and review the permission prompt.
 4. Re-enter relay host, server ID, and token, restore a non-default port, language, and update-check preferences if needed, then connect and verify Diagnose / pairing.
 5. After the new plugin is stable, decide whether to run `orca plugin uninstall super3kl.orca-tunnel --environment local`.
 
 The same relay host and server ID must not stay online from the old desktop plugin, the new desktop plugin, and a headless bridge at once; a later authenticated bridge replaces the earlier one (close code 4009).
 
-In the **Orca Tunnel** panel: set **Relay host** (`orca.example.com`), **Server ID** (unique per machine), save the Bearer token, then **Connect**. Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link into rewrite pairing. Toggle **EN / 中文** anytime; run **Diagnose** to compare remote `/health` version against the plugin (`0.3.5`) and verify `GET /api/servers` auth. Diagnose treats relay `0.3.3` and later as compatible with this plugin.
+In the **Orca Tunnel** panel, set **Relay host** and a unique **Server ID**, save the relay’s token, then select **Connect**. If an older token cannot be matched to the saved relay on upgrade, verify the host and enter its token again.
+
+Use **Generate Desktop / Mobile**, scan the QR, or paste an `orca://pair?code=…` link to rewrite it. Toggle **EN / 中文** anytime. **Diagnose** compares the remote `/health` version with the plugin (`0.3.6`) and verifies `GET /api/servers` authentication. It accepts relay `0.3.3` and later.
 
 Local development load (interactive approval):
 
@@ -284,7 +305,7 @@ Do **not** commit `node_modules/` or `.orca/`.
 
 ## Publish
 
-1. Bump the shared version to the new release in `orca-plugin.json`, `src/protocol.ts`, root `package.json`, `server/package.json`, relay `VERSION`, headless `VERSION`, and the VPS installer / Compose defaults. v0.3.5 aligns those components; v0.3.4 remains the first `ws-tunnel` desktop identity.
+1. Update `orca-plugin.json`, `src/protocol.ts`, both package manifests and lockfiles, both `VERSION` constants and the VPS installer and Compose defaults. Run `node scripts/check-versions.mjs --test`. Keep the compatibility floor and the v0.3.4 plugin ID cutoff independent of the release number.
 2. Commit, push, tag `v<version>`.
 3. Add GitHub topic `orca-plugin`.
 4. `orca plugin release-entry . --json` for catalog paste.
