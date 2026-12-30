@@ -51,6 +51,7 @@ import {
   PLUGIN_ID_MIN_VERSION,
   PLUGIN_KEY,
   PLUGIN_VERSION,
+  relayTarget,
   statusLabel,
   versionLink,
   type UpdatePrefs,
@@ -81,6 +82,7 @@ const clientEndpoint = atom<string | null>(null)
 const logsText = atom('')
 const notice = atom<string | null>(null)
 
+const authenticated = atom<BridgeState['authenticated']>(null)
 const savedRelayHost = atom('')
 const savedServerId = atom('')
 const savedLocalOrcaPort = atom('6768')
@@ -176,6 +178,7 @@ const draftServerId = atom('')
 const draftLocalOrcaPort = atom('6768')
 const draftAutoConnect = atom(false)
 const draftToken = atom('')
+const saving = atom(false)
 const pairingInput = atom('')
 const pairingOutput = atom('')
 const pairingQrRows = atom<QrRun[][] | null>(null)
@@ -252,7 +255,8 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
   const fleetContextChanged =
     (prevHost !== '' && state.config.relayHost !== prevHost) ||
     state.hasToken !== prevHasToken ||
-    nextLoopback !== prevLoopback
+    nextLoopback !== prevLoopback ||
+    nextConfigGen !== prevConfigGen
   const diagnoseContextChanged =
     (prevHost !== '' && state.config.relayHost !== prevHost) ||
     (prevServerId !== '' && state.config.serverId !== prevServerId) ||
@@ -262,6 +266,7 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
     nextConfigGen !== prevConfigGen
 
   set(status, state.status)
+  set(authenticated, state.authenticated ?? null)
   set(latencyMs, state.latencyMs)
   set(connectedAt, state.connectedAt)
   set(activeSessions, state.activeSessions)
@@ -282,6 +287,7 @@ function applyStatus(state: BridgeState, opts?: { collapseSettings?: boolean }):
 
   if (fleetContextChanged) {
     set(fleetPage, 0)
+    set(selectedEndpoint, '')
     set(managedNode, '')
     set(confirmedDowngrade, '')
     fleetContextGen++
@@ -436,26 +442,68 @@ async function refreshState(): Promise<void> {
   }
 }
 
+function draftRelayChanged(): boolean {
+  const allowInsecureLoopback = read(savedAllowInsecureLoopback)
+  return relayTarget({ relayHost: read(draftRelayHost), allowInsecureLoopback }) !==
+    relayTarget({ relayHost: read(savedRelayHost), allowInsecureLoopback })
+}
+
+// Both save buttons submit the displayed authority with the draft secret in one RPC.
 async function saveConfig(): Promise<void> {
-  const port = Number.parseInt(read(draftLocalOrcaPort), 10)
-  const state = await plugin.request('orcaTunnel.saveConfig', {
-    relayHost: read(draftRelayHost).trim(),
-    serverId: read(draftServerId).trim(),
-    localOrcaPort: Number.isFinite(port) ? port : 6768,
-    autoConnect: read(draftAutoConnect)
-  })
-  if (panelSignal?.aborted) return
-  settingsUserExpanded = false
-  applyStatus(state, { collapseSettings: true })
-  syncDraftsFromConfig(state.config)
-  set(notice, t(currentLocale(), 'notice.settingsSaved'))
-  if (state.hasToken && state.config.relayHost) {
-    void refreshFleet({ force: true })
+  if (read(saving)) return
+  const port = read(draftLocalOrcaPort)
+  const relayHost = read(draftRelayHost).trim()
+  const serverId = read(draftServerId).trim()
+  const autoConnect = read(draftAutoConnect)
+  const token = read(draftToken).trim()
+  const replacingToken = !!token && read(hasToken) && !draftRelayChanged()
+  set(saving, true)
+  try {
+    const state = await plugin.request('orcaTunnel.saveConfig', {
+      relayHost, serverId, autoConnect,
+      localOrcaPort: Number.parseInt(port, 10) || 6768,
+      ...(token ? { token } : {})
+    })
+    if (panelSignal?.aborted) return
+    settingsUserExpanded = false
+    applyStatus(state, { collapseSettings: true })
+    if (relayHost === read(draftRelayHost).trim() && serverId === read(draftServerId).trim() &&
+        port === read(draftLocalOrcaPort) && autoConnect === read(draftAutoConnect)) {
+      syncDraftsFromConfig(state.config)
+    }
+    if (token === read(draftToken).trim()) set(draftToken, '')
+    set(notice, t(currentLocale(), token ? 'notice.tokenSaved' : 'notice.settingsSaved'))
+    // A standalone rotation must not trigger a speculative Fleet request to the prior relay.
+    if (!replacingToken && state.hasToken && state.config.relayHost && !draftRelayChanged()) {
+      void refreshFleet({ force: true })
+    }
+  } catch (err) {
+    if (panelSignal?.aborted) return
+    const message = err instanceof Error ? err.message : t(currentLocale(), 'worker.saveFailed')
+    set(notice, redactSecrets(message, [token]))
+  } finally {
+    set(saving, false)
+  }
+}
+
+async function clearToken(): Promise<void> {
+  set(draftToken, '')
+  set(selectedEndpoint, '')
+  invalidatePanelDiagnose()
+  try {
+    const state = await plugin.request('orcaTunnel.clearToken')
+    if (panelSignal?.aborted) return
+    applyStatus(state)
+    set(notice, t(currentLocale(), 'notice.tokenCleared'))
+  } catch {
+    const state = await plugin.request('orcaTunnel.getState').catch(() => null)
+    if (panelSignal?.aborted) return
+    if (state) applyStatus(state)
+    set(notice, t(currentLocale(), 'worker.clearFailed'))
   }
 }
 
 async function switchLocale(next: Locale): Promise<void> {
-  set(configuredLocale, next)
   try {
     const state = await plugin.request('orcaTunnel.saveConfig', { locale: next })
     if (panelSignal?.aborted) return
@@ -479,13 +527,13 @@ function resetDrafts(): void {
 
 function syncFleetAutoRefresh(enabled: boolean): void {
   clearFleetAutoTimer()
-  if (!enabled || panelSignal?.aborted) return
+  if (!enabled || panelSignal?.aborted || !read(hasToken) || !read(savedRelayHost)) return
   fleetAutoTimer = setInterval(() => {
     if (panelSignal?.aborted || !read(fleetAutoRefresh)) {
       clearFleetAutoTimer()
       return
     }
-    if (!read(hasToken) || !read(savedRelayHost)) return
+    if (!read(hasToken) || !read(savedRelayHost) || draftRelayChanged() || read(saving)) return
     void refreshFleet({ force: true })
   }, 15_000)
 }
@@ -519,7 +567,7 @@ export function setup(ctx: PanelContext): () => void {
         prevStatus !== 'connected' &&
         payload.status === 'connected' &&
         payload.hasToken &&
-        payload.config.relayHost
+        payload.config.relayHost && !draftRelayChanged() && !read(saving)
       ) {
         void refreshFleet({ force: true })
       }
@@ -543,6 +591,7 @@ export function setup(ctx: PanelContext): () => void {
   }
   return () => {
     if (panelSignal === ctx.signal) {
+      set(draftToken, '')
       panelSignal = null
       updateSeq++
       clearUpdateTimers()
@@ -579,7 +628,8 @@ export default function Panel() {
     read(lastErrorDetail)
   )
   const msg = read(notice)
-  const tokenSet = read(hasToken)
+  const tokenSet = read(hasToken) && !draftRelayChanged()
+  const relay = read(draftRelayHost).trim()
   const connected = read(connectedAt)
   const showSettings = read(settingsExpanded) || st !== 'connected' || draftsDirty()
 
@@ -665,8 +715,8 @@ export default function Panel() {
             <Stack gap="xs">
               <Text size="sm">
                 {t(locale, 'settings.connectedSummary', {
-                  host: read(savedRelayHost) || '—',
-                  serverId: read(savedServerId) || '—'
+                  host: read(authenticated)?.relayHost || read(savedRelayHost) || '—',
+                  serverId: read(authenticated)?.serverId || read(savedServerId) || '—'
                 })}
               </Text>
               <Text size="xs" muted>
@@ -720,7 +770,7 @@ export default function Panel() {
                 onChange={(v) => set(draftAutoConnect, v)}
               />
               <Row gap="xs" wrap>
-                <Button onPress={() => void saveConfig()}>{t(locale, 'settings.save')}</Button>
+                <Button disabled={read(saving)} onPress={() => void saveConfig()}>{t(locale, 'settings.save')}</Button>
                 <Button variant="ghost" onPress={resetDrafts}>
                   {t(locale, 'settings.reset')}
                 </Button>
@@ -744,6 +794,11 @@ export default function Panel() {
               {tokenSet ? t(locale, 'token.set') : t(locale, 'token.notSet')}
             </Badge>
           </Text>
+          {relay && (!tokenSet || read(draftToken).trim()) ? (
+            <Text size="sm" tone="warning">
+              {t(locale, tokenSet ? 'token.replacing' : 'token.relayRequired', { host: relay })}
+            </Text>
+          ) : null}
           {showSettings ? (
             <>
               <Input
@@ -757,43 +812,15 @@ export default function Panel() {
               />
               <Row gap="xs" wrap>
                 <Button
+                  disabled={read(saving)}
                   onPress={() => {
-                    const tok = read(draftToken).trim()
-                    if (!tok) {
-                      set(notice, t(currentLocale(), 'notice.enterTokenFirst'))
-                      return
-                    }
-                    void plugin
-                      .request('orcaTunnel.setToken', { token: tok })
-                      .then((state) => {
-                        if (panelSignal?.aborted) return
-                        invalidatePanelDiagnose()
-                        applyStatus(state)
-                        set(draftToken, '')
-                        set(notice, t(currentLocale(), 'notice.tokenSaved'))
-                        if (state.config.relayHost) {
-                          void refreshFleet({ force: true })
-                        }
-                      })
-                      .catch((e) => set(notice, e instanceof Error ? e.message : String(e)))
+                    if (read(draftToken).trim()) void saveConfig()
+                    else set(notice, t(currentLocale(), 'notice.enterTokenFirst'))
                   }}
                 >
                   {t(locale, 'token.save')}
                 </Button>
-                <Button
-                  variant="ghost"
-                  tone="danger"
-                  onPress={() => {
-                    void plugin.request('orcaTunnel.clearToken').then((state) => {
-                      if (panelSignal?.aborted) return
-                      invalidatePanelDiagnose()
-                      applyStatus(state)
-                      set(draftToken, '')
-                      set(selectedEndpoint, '')
-                      set(notice, t(currentLocale(), 'notice.tokenCleared'))
-                    })
-                  }}
-                >
+                <Button variant="ghost" tone="danger" onPress={() => void clearToken()}>
                   {t(locale, 'token.clear')}
                 </Button>
               </Row>

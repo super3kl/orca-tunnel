@@ -243,7 +243,7 @@ test('connection cap enforcement', async () => {
 
 test('max payload rejection', async () => {
   // Keep maxPayload large enough for open/control envelopes; oversized data still rejected.
-  await withServer({ maxPayloadBytes: 256 }, async (_relay, addr, track) => {
+  await withServer({ maxPayloadBytes: 1024 }, async (_relay, addr, track) => {
     const bridge = await openWs(`ws://${addr.host}:${addr.port}/_bridge`, track)
     bridge.send(JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: SERVER_ID }))
     await onceMessage(bridge)
@@ -252,7 +252,7 @@ test('max payload rejection', async () => {
     const openMsg = await onceMessage(bridge)
     assert.equal(decodeEnvelope(openMsg.data).header.type, 'open')
 
-    const big = Buffer.alloc(512, 0x41)
+    const big = Buffer.alloc(1025, 0x41)
     const closed = onceClose(client, 5000)
     client.send(big, { binary: true })
     // ws maxPayload and/or our handler should terminate the client socket
@@ -332,7 +332,7 @@ test('bridge drop closes clients with 1013', async () => {
 test('heartbeat miss notifies clients before reclaiming blackholed sockets and isolates a replacement', async () => {
   let missedAt
   await withServer({
-    heartbeatMs: 300,
+    heartbeatMs: 1000,
     log: (message) => {
       if (message.startsWith('bridge heartbeat miss ')) missedAt = performance.now()
     }
@@ -352,7 +352,7 @@ test('heartbeat miss notifies clients before reclaiming blackholed sockets and i
     const stalledId = decodeEnvelope((await stalledOpen).data).header.connectionId
     const stalledSocket = previous.sessions.get(stalledId)
 
-    const clientClosed = onceClose(client, 2000)
+    const clientClosed = onceClose(client, 4000)
     stalledClient.pause()
     bridge.pause()
     assert.deepEqual(await clientClosed, { code: CLOSE.TRY_AGAIN_LATER, reason: 'bridge unavailable' })
@@ -394,7 +394,7 @@ test('heartbeat miss notifies clients before reclaiming blackholed sockets and i
 })
 
 test('heartbeat close preserves 1001 and relay shutdown releases peers still in close grace', async () => {
-  await withServer({ heartbeatMs: 100 }, async (relay, addr, track) => {
+  await withServer({ heartbeatMs: 1000 }, async (relay, addr, track) => {
     const url = `ws://${addr.host}:${addr.port}`
     const bridge = await openWs(`${url}/_bridge`, track, { autoPong: false })
     bridge.send(JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: SERVER_ID }))
@@ -1077,7 +1077,7 @@ test('client lifecycle logs are single-shot, timed, and redact secrets', async (
 test('bridge heartbeat timeout logs client closed once', async () => {
   const logs = []
   await withServer({
-    heartbeatMs: 80,
+    heartbeatMs: 1000,
     clientHeartbeatMs: 0,
     log: (msg) => logs.push(msg)
   }, async (_relay, addr, track) => {
@@ -1089,7 +1089,7 @@ test('bridge heartbeat timeout logs client closed once', async () => {
     const client = await openWs(`${url}/s/${SERVER_ID}`, track)
     const connectionId = decodeEnvelope((await opened).data).header.connectionId
     const connId = connectionId.slice(0, 12)
-    await onceClose(client, 2000)
+    await onceClose(client, 4000)
     await waitFor(() => logs.filter((l) => l.startsWith('client closed ') && l.includes(`connId=${connId}`)).length === 1)
     const line = logs.find((l) => l.startsWith('client closed ') && l.includes(`connId=${connId}`))
     assert.equal(parseLogFields(line).reason, 'bridge-heartbeat-timeout')
@@ -1379,7 +1379,7 @@ test('client ping resets heartbeat liveness and grace hard-close is bounded', as
 
 test('CLOSING oversized client is hard-closed within grace and shutdown stays fast', async () => {
   await withServer({
-    maxPayloadBytes: 512,
+    maxPayloadBytes: 1024,
     clientHeartbeatMs: 40,
     clientCloseGraceMs: 30
   }, async (relay, addr, track) => {
@@ -1393,7 +1393,7 @@ test('CLOSING oversized client is hard-closed within grace and shutdown stays fa
     const serverWs = relay._bridges.get(SERVER_ID).sessions.get(connectionId)
     client.pause()
     const closes = collectBridgeCloses(bridge)
-    client.send(Buffer.alloc(513, 0x65), { binary: true })
+    client.send(Buffer.alloc(1025, 0x65), { binary: true })
     await waitFor(() => relay._bridges.get(SERVER_ID).sessions.has(connectionId) === false, 1500)
     await waitFor(() => serverWs.readyState === WebSocket.CLOSED, 1000)
     await waitFor(() => closes.some((h) => h.connectionId === connectionId), 1000)
@@ -1677,4 +1677,62 @@ test('throwing client closed log still finishes shutdown without unhandled rejec
     }
     await relay.close()
   }
+})
+
+test('legacy relay limits reject malformed and out-of-range env values without logging input', (t) => {
+  const logs = []
+  t.mock.method(console, 'error', message => logs.push(message))
+  for (const [suffix, key, min, max, fallback] of [
+    ['PORT', 'port', 1, 65535, 8787],
+    ['MAX_CONNECTIONS_PER_SERVER', 'maxConnectionsPerServer', 1, 4096, 32],
+    ['MAX_PAYLOAD_BYTES', 'maxPayloadBytes', 1024, 16_777_216, 16_777_216],
+    ['AUTH_TIMEOUT_MS', 'authTimeoutMs', 100, 2_147_483_647, 5000],
+    ['HEARTBEAT_MS', 'heartbeatMs', 1000, 2_147_483_647, 20_000]
+  ]) {
+    const name = 'ORCA_TUNNEL_' + suffix
+    const saved = process.env[name]
+    try {
+      for (const value of [-1, 'NaN', min + TOKEN, min + 0.5, min - 1, max + 1, '9'.repeat(30)]) {
+        logs.length = 0
+        process.env[name] = String(value)
+        assert.equal(readEnvConfig()[key], fallback)
+        assert.ok(logs.some(l => l.includes('warn:') && l.includes(name) && l.includes(String(fallback))))
+        assert.ok(logs.every(l => !l.includes(TOKEN)))
+      }
+      for (const value of [min, max]) {
+        logs.length = 0
+        process.env[name] = String(value)
+        assert.equal(readEnvConfig()[key], value)
+        assert.ok(logs.every(l => !l.includes(name)))
+      }
+    } finally {
+      if (saved === undefined) delete process.env[name]
+      else process.env[name] = saved
+    }
+  }
+})
+
+test('programmatic relay limits reject invalid inputs and keep port zero for ephemeral listeners', async () => {
+  const logs = []
+  const relay = createRelayServer({
+    token: TOKEN, port: '123' + TOKEN, maxConnectionsPerServer: -1, maxPayloadBytes: 16_777_217,
+    authTimeoutMs: NaN, heartbeatMs: 2_147_483_648, log: line => logs.push(line)
+  })
+  try {
+    assert.equal(relay.getAddress().port, 8787)
+    assert.equal(logs.length, 5)
+    assert.ok(logs.every(l => l.includes('warn:') && !l.includes(TOKEN)))
+  } finally {
+    await relay.close()
+  }
+  logs.length = 0
+  await withServer({ port: 0, maxConnectionsPerServer: -1, heartbeatMs: 1000.1, log: l => logs.push(l) },
+    async (_, addr, track) => {
+      assert.ok(addr.port > 0)
+      assert.equal(logs.filter(l => l.includes('warn:')).length, 2)
+      const ws = await openWs(`ws://${addr.host}:${addr.port}/_bridge`, track)
+      ws.send(JSON.stringify({ type: 'auth', v: 1, token: TOKEN, serverId: SERVER_ID }))
+      assert.equal(JSON.parse((await onceMessage(ws)).data).heartbeatMs, 20_000)
+      await openWs(`ws://${addr.host}:${addr.port}/s/${SERVER_ID}`, track)
+    })
 })

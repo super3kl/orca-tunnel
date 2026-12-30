@@ -178,6 +178,11 @@ const EN = {
   'settings.save': 'Save settings',
   'settings.reset': 'Reset drafts',
   'notice.settingsSaved': 'Settings saved',
+  'token.replacing': 'This replaces the token for {host}. To switch relays, edit the host before saving.',
+  'token.relayRequired': 'Enter a token for {host}. You can save the relay and token together.',
+  'worker.saveFailed': 'Could not save changes. Check storage permissions and try again.',
+  'worker.rollbackFailed': 'Could not restore all settings. Check the saved relay before connecting.',
+  'worker.clearFailed': 'Bridge stopped. Could not delete the saved token. Try clearing it again.',
   'notice.draftsReset': 'Drafts reset',
 
   'card.token.title': 'Encrypted token',
@@ -460,6 +465,11 @@ const ZH_CN: Record<MessageKey, string> = {
   'settings.save': '保存配置',
   'settings.reset': '重置草稿',
   'notice.settingsSaved': '配置已保存',
+  'token.replacing': '保存后将替换 {host} 的令牌。如需切换中继，请先修改中继地址。',
+  'token.relayRequired': '请为 {host} 输入认证令牌。中继地址与令牌可以一起保存。',
+  'worker.saveFailed': '保存失败，请检查存储权限后重试。',
+  'worker.rollbackFailed': '未能完全恢复配置，请在连接前核对已保存的中继地址。',
+  'worker.clearFailed': '桥接已停止，但未能删除已保存的令牌。请再次尝试清除。',
   'notice.draftsReset': '已重置草稿',
 
   'card.token.title': '加密令牌',

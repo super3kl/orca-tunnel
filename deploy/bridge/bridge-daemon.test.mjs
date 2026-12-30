@@ -578,24 +578,22 @@ test('authentication timeout after WebSocket open destroys the upstream socket',
   assert.ok(logs.every((entry) => !entry.includes('connect timeout')))
 })
 
-test('reconnect delay jitters below the cap and resets only after auth_ok', async (t) => {
+test('short authenticated sessions keep exponential backoff and only stable sessions reset it', async (t) => {
   const logs = captureLogs(t)
   let attempts = 0
   const peer = await listenBridgePeer(t, (ws) => {
     ws.once('message', () => {
       attempts++
-      if (attempts === 5) {
-        acceptBridge(ws)
-        ws.close()
-      } else {
-        ws.send(JSON.stringify({ type: 'auth_err' }))
-      }
+      acceptBridge(ws)
+      if (attempts === 5) setTimeout(() => ws.close(), 130)
+      else ws.close()
     })
   })
   const samples = [0, 1, 1, 0, 0]
   const stop = launchDaemon(t, bridgeConfig(peer.port), {
     backoffBaseMs: 50,
     backoffMaxMs: 130,
+    stableConnectionMs: 100,
     random: () => samples.shift() ?? 0.5
   })
   const delays = () => logs.flatMap((entry) => {
@@ -606,7 +604,57 @@ test('reconnect delay jitters below the cap and resets only after auth_ok', asyn
   await waitFor(() => delays().length >= 5, 'expected five reconnect delays')
   await stop()
   assert.deepEqual(delays().slice(0, 5), [[40, 1], [120, 2], [130, 3], [104, 4], [40, 1]])
-  assert.equal(logs.filter((entry) => entry.includes('authenticated as')).length, 1)
+  assert.equal(logs.filter((entry) => entry.includes('authenticated as')).length, 5)
+})
+
+test('two daemons with one serverId cannot start a rapid supersession loop', async (t) => {
+  const logs = captureLogs(t)
+  const relay = createRelayServer({ port: 0, token: TOKEN, log: () => {} })
+  t.after(() => relay.close())
+  const { port } = await relay.listen()
+  const authCount = () => logs.filter(l => l === `[orca-tunnel-bridge] info: authenticated as ${SERVER_ID}`).length
+  const opts = { backoffBaseMs: 5, backoffMaxMs: 10, random: () => 0.25 }
+  const stopFirst = launchDaemon(t, bridgeConfig(port), opts)
+  await waitFor(() => authCount() === 1, 'first daemon did not connect')
+  const stopSecond = launchDaemon(t, bridgeConfig(port), opts)
+  await waitFor(() => logs.some(l => l.includes('reconnect in 90000ms')), 'missing 4009 backoff')
+  assert.ok(logs.some(l => l.includes(`warn: bridge superseded by another connection for serverId=${SERVER_ID} (4009)`)))
+  assert.ok(logs.some(l => l.includes('bridge closed code=4009 reason=superseded')))
+  await delay(150)
+  assert.equal(authCount(), 2)
+  assert.equal(relay._bridges.size, 1)
+  await Promise.all([stopFirst(), stopSecond()])
+})
+
+test('4001 logs the probe warning and uses a long jittered retry, with a sanitized reason', async (t) => {
+  const logs = captureLogs(t)
+  const peer = await listenBridgePeer(t, ws => {
+    ws.once('message', () => ws.close(4001, `rejected\n${TOKEN} https://example.com/?secret=abc ${'x'.repeat(48)}`))
+  })
+  const stop = launchDaemon(t, bridgeConfig(peer.port), { backoffBaseMs: 10 })
+  await waitFor(() => logs.some(l => l.includes('reconnect in 180000ms')), 'missing 4001 backoff')
+  assert.ok(logs.some(l => l.includes('warn: auth rejected by relay (4001 unauthorized)')))
+  const line = logs.find(l => l.includes('bridge closed code=4001 reason=rejected'))
+  assert.ok(line && line.split('reason=')[1].length <= 80)
+  assert.ok(logs.every(l => !l.includes(TOKEN) && !/example\.com|secret=|[\r\n]/.test(l)))
+  await stop()
+})
+
+test('after long-window rejection the daemon recovers automatically when auth succeeds', async (t) => {
+  const logs = captureLogs(t)
+  let attempts = 0
+  const peer = await listenBridgePeer(t, ws => ws.once('message', () => {
+    if (++attempts === 1) ws.close(4001, 'unauthorized')
+    else if (attempts === 2) ws.close(4009, 'superseded')
+    else acceptBridge(ws)
+  }))
+  const stop = launchDaemon(t, bridgeConfig(peer.port), {
+    unauthorizedBackoffMs: [40, 60], supersededBackoffMs: [60, 100]
+  })
+  await waitFor(() => logs.some(l => l.includes('authenticated as')), 'failed to recover')
+  assert.ok(logs.some(l => l.includes('reconnect in 50ms (attempt 1)')))
+  assert.ok(logs.some(l => l.includes('reconnect in 80ms (attempt 2)')))
+  await stop()
 })
 
 for (const signal of ['SIGTERM', 'SIGINT']) {

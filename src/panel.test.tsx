@@ -64,6 +64,110 @@ function sampleFleet(overrides?: Partial<Extract<FleetResult, { ok: true }>>): F
   }
 }
 
+for (const [name, scenario] of Object.entries(scenarios)) {
+  for (const theme of ['light', 'dark'] as const) {
+    test(`panel.check.ts ${name} mounts in ${theme} without warnings or unsupported elements`, async () => {
+      const host = mockHost(scenario)
+      // Give non-stubbed requests the real worker, with network calls disabled.
+      setWorkerOptions({ fetchImpl: async () => { throw new Error('offline') } })
+      const worker = await mountWorker(workerMain, { host })
+      try {
+        const view = await mount(panel, { host, theme })
+        try {
+          await view.settled()
+          assert.ok(view.find({ text: 'Orca Tunnel' }))
+          assert.deepEqual(view.warnings, [])
+          assert.deepEqual(view.errors, [])
+          assert.equal(JSON.stringify(view.tree()).includes('Unsupported'), false)
+        } finally {
+          await view.unmount()
+        }
+      } finally {
+        await worker.deactivate()
+      }
+    })
+  }
+}
+
+test('both save buttons apply the displayed host and credential together regardless of edit order', async () => {
+  for (const button of ['Save settings', 'Save token']) {
+    const requests: [string, string | null][] = []
+    setWorkerOptions({ fetchImpl: async (url, init) => {
+      requests.push([String(url), new Headers(init?.headers).get('authorization')])
+      return Response.json({ ok: true, serverTime: 1, uptimeMs: 1, servers: [] })
+    } })
+    const host = mockHost()
+    const worker = await mountWorker(workerMain, { host })
+    try {
+      await worker.request('orcaTunnel.saveConfig', {
+        relayHost: 'old.example.com', serverId: 'desktop', token: 'fixture-old-credential', locale: 'en'
+      })
+      const view = await mount(panel, { host })
+      try {
+        await view.settled()
+        assert.equal(requests.length, 1)
+        requests.length = 0
+        const changeHost = () => view.type({ label: 'Relay host' }, 'new.example.com', { replace: true })
+        const changeToken = () => view.type({ label: 'Auth token' }, 'fixture-new-credential', { replace: true })
+        if (button === 'Save token') { await changeToken(); await changeHost() }
+        else { await changeHost(); await changeToken() }
+        assert.equal(requests.length, 0)
+        await view.press({ text: button })
+        await view.settled()
+        assert.deepEqual(requests, [['https://new.example.com/api/servers', 'Bearer fixture-new-credential']])
+        assert.equal(view.valueOf({ label: 'Auth token' }), '')
+        assert.equal(JSON.stringify(view.tree()).includes('fixture-new-credential'), false)
+        assert.deepEqual(view.errors, [])
+      } finally {
+        await view.unmount()
+      }
+    } finally {
+      await worker.deactivate()
+    }
+  }
+})
+
+test('switching without a credential pauses Fleet and prompts for the new relay in both languages', async () => {
+  let calls = 0
+  setWorkerOptions({ fetchImpl: async () => {
+    calls++
+    return Response.json({ ok: true, serverTime: 1, uptimeMs: 1, servers: [] })
+  } })
+  const host = mockHost()
+  const worker = await mountWorker(workerMain, { host })
+  mock.timers.enable({ apis: ['setInterval'] })
+  try {
+    await worker.request('orcaTunnel.saveConfig', {
+      relayHost: 'a.example.com', serverId: 'desktop', token: 'fixture-old-credential', locale: 'en'
+    })
+    const view = await mount(panel, { host })
+    try {
+      await view.settled()
+      assert.equal(calls, 1)
+      await view.type({ label: 'Auth token' }, 'rotated-credential-test', { replace: true })
+      assert.ok(view.find({ text: /This replaces the token for a\.example\.com/ }))
+      await view.press({ text: 'Save token' })
+      assert.equal(calls, 1)
+      await view.toggle({ label: 'Auto-refresh while panel is open' })
+      await view.type({ label: 'Relay host' }, 'b.example.com', { replace: true })
+      await view.press({ text: 'Save settings' })
+      mock.timers.tick(31_000)
+      await view.settled()
+      assert.equal(calls, 1)
+      assert.ok(view.find({ text: /Enter a token for b\.example\.com/ }))
+      assert.equal(view.find({ text: 'Refresh' })?.disabled, true)
+      await view.press({ text: '中文' })
+      assert.ok(view.find({ text: /请为 b\.example\.com 输入认证令牌/ }))
+      assert.deepEqual(view.errors, [])
+    } finally {
+      await view.unmount()
+    }
+  } finally {
+    mock.timers.reset()
+    await worker.deactivate()
+  }
+})
+
 test('update controls are independent, bilingual, and require confirmation to display downgrade commands', async () => {
   let state = baseState()
   let data: UpdateView = github
@@ -785,7 +889,7 @@ test('v0.2 fleet overview shows friendly upgrade callout for v0.1 server 404', a
   await view.unmount()
 })
 
-test('v0.2 F2 panel: changing relayHost while fleet request is pending triggers fresh fetch and ignores stale response', async () => {
+test('panel: saving relayHost with a replacement token fetches fresh Fleet and ignores stale responses', async () => {
   const resolvers: Array<(r: FleetResult) => void> = []
   let state = baseState({
     hasToken: true,
@@ -809,7 +913,8 @@ test('v0.2 F2 panel: changing relayHost while fleet request is pending triggers 
         state = baseState({
           ...state,
           fleet: null,
-          config: { ...state.config, ...input }
+          hasToken: Boolean(input.token),
+          config: { ...state.config, relayHost: input.relayHost ?? '' }
         })
         return state
       },
@@ -834,11 +939,12 @@ test('v0.2 F2 panel: changing relayHost while fleet request is pending triggers 
 
   // Edit Relay host draft first, then trigger an in-flight Refresh on old.example.com
   await view.type({ label: 'Relay host' }, 'new.example.com', { replace: true })
+  await view.type({ label: 'Auth token' }, 'new-credential-1234', { replace: true })
   const refreshP = view.press({ text: 'Refresh' })
   await new Promise((r) => setTimeout(r, 15))
   assert.equal(resolvers.length, 1)
 
-  // Save new.example.com while request #1 is still loading -> must force a fresh fetch #2
+  // A credential submitted with the host allows a fresh request.
   const saveP = view.press({ text: 'Save settings' })
   await new Promise((r) => setTimeout(r, 15))
   assert.equal(resolvers.length, 2)

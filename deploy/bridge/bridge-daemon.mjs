@@ -132,6 +132,16 @@ function redact(text, secrets) {
   return out
 }
 
+// The peer controls the entire close reason. Strip credentials before truncating
+// so a boundary cannot expose part of a known secret or URL.
+function safeCloseReason(reason, secrets) {
+  return redact(reason ?? '', secrets)
+    .replace(/[a-z][a-z\d+.-]*:\/\/\S+/gi, '[URL]')
+    .replace(/\b(?:bearer\s+|(?:token|password|secret)\s*[:=]\s*)\S+/gi, '[REDACTED]')
+    .replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ')
+    .trim().slice(0, 80)
+}
+
 function isLoopbackHostname(hostname) {
   let h = hostname.trim().toLowerCase()
   if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1)
@@ -165,6 +175,11 @@ function platformMeta() {
 
 function log(level, msg, secrets) {
   console.error(`[orca-tunnel-bridge] ${level}: ${redact(msg, secrets)}`)
+}
+
+function backoffWindow(range, fallback) {
+  return Array.isArray(range) && range.length === 2 && range.every(Number.isInteger) &&
+    range[0] > 0 && range[0] <= range[1] && range[1] <= 2_147_483_647 ? range : fallback
 }
 
 function boundedMs(value, fallback, min, max) {
@@ -301,6 +316,9 @@ export function loadBridgeConfig(envMap = process.env) {
  *   softDeathMs?: number,
  *   backoffBaseMs?: number,
  *   backoffMaxMs?: number,
+ *   stableConnectionMs?: number,
+ *   unauthorizedBackoffMs?: [number, number],
+ *   supersededBackoffMs?: [number, number],
  *   random?: () => number
  * }} [opts]
  */
@@ -321,6 +339,9 @@ export async function runBridgeDaemon(cfg, opts = {}) {
   )
   const backoffBaseMs = boundedMs(opts.backoffBaseMs, 1000, 1, 15_000)
   const backoffMaxMs = boundedMs(opts.backoffMaxMs, 15_000, backoffBaseMs, 120_000)
+  const stableConnectionMs = boundedMs(opts.stableConnectionMs, 30_000, 1, 2_147_483_647)
+  const unauthorizedBackoff = backoffWindow(opts.unauthorizedBackoffMs, [60_000, 300_000])
+  const supersededBackoff = backoffWindow(opts.supersededBackoffMs, [60_000, 180_000])
   const random = opts.random ?? Math.random
 
   let stopped = false
@@ -927,7 +948,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
   const connectOnce = () =>
     new Promise((resolve) => {
       let settled = false
-      let authenticated = false
+      let authenticatedAt = null
       let endNoted = false
       let ws = null
       /** @type {{ dispose: () => void, getPhase: () => 'tcp' | 'tls' | 'ws-upgrade' } | null} */
@@ -949,11 +970,12 @@ export async function runBridgeDaemon(cfg, opts = {}) {
         noteConnectAttemptEnd(endReason, attemptCurveLabel)
       }
 
-      const finish = (ok = false) => {
+      const finish = (closeCode = 0) => {
         if (settled) return
         settled = true
         // Non-TLS ends (remote close, abort, dial errors already via fail) must reset the streak.
-        if (!ok) noteEnd('other')
+        if (authenticatedAt === null) noteEnd('other')
+        else if (performance.now() - authenticatedAt >= stableConnectionMs) reconnectAttempt = 0
         cancelConnectOnce = null
         clearTimeout(connectTimer)
         clearTimeout(authTimer)
@@ -977,7 +999,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
             /* ignore */
           }
         }
-        resolve(ok)
+        resolve(closeCode)
       }
 
       /** @param {string} message @param {'tls-handshake-timeout' | 'other'} [endReason] */
@@ -985,7 +1007,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
         if (settled) return
         noteEnd(endReason)
         log('warn', message, secrets)
-        finish(false)
+        finish()
       }
 
       const noteActivity = () => {
@@ -1051,7 +1073,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
         inbound = inbound.then(async () => {
           if (settled) return
           if (typeof data === 'string') {
-            if (authenticated || !authTimer) return
+            if (authenticatedAt !== null || !authTimer) return
             let msg
             try {
               msg = JSON.parse(data)
@@ -1059,13 +1081,12 @@ export async function runBridgeDaemon(cfg, opts = {}) {
               return
             }
             if (msg?.type === 'auth_err') {
-              fail('auth rejected')
+              finish(CLOSE.UNAUTHORIZED)
             } else if (msg?.type === 'auth_ok' && (msg.v === undefined || msg.v === WIRE_VERSION)) {
               clearTimeout(authTimer)
               authTimer = null
-              authenticated = true
+              authenticatedAt = performance.now()
               bridge = ws
-              reconnectAttempt = 0
               consecutiveTlsTimeouts = 0
               // Exact line required by upgrade-macos-bridge / upgrade-bridge-probe matchers.
               log('info', `authenticated as ${cfg.serverId}`, secrets)
@@ -1074,7 +1095,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
             }
             return
           }
-          if (!authenticated) return
+          if (authenticatedAt === null) return
           try {
             const bytes = toUint8ArraySync(data) ?? (await toUint8Array(data))
             if (settled) return
@@ -1088,10 +1109,14 @@ export async function runBridgeDaemon(cfg, opts = {}) {
       }
 
       const onError = () => fail('bridge WebSocket error')
-      const onClose = () => {
+      const onClose = (ev) => {
         ws.removeEventListener?.('error', onError)
         ws.removeEventListener?.('close', onClose)
-        finish(authenticated)
+        if (settled) return
+        const code = Number.isInteger(ev.code) ? ev.code : 1006
+        const reason = safeCloseReason(ev.reason, secrets)
+        log('warn', `bridge closed code=${code} reason=${reason || '(none)'}`, secrets)
+        finish(code)
       }
       const onReady = (socket) => {
         ws = socket
@@ -1123,7 +1148,7 @@ export async function runBridgeDaemon(cfg, opts = {}) {
         fail('connect timeout', 'other')
       }
 
-      cancelConnectOnce = () => finish(false)
+      cancelConnectOnce = () => finish()
       const connectTimer = setTimeout(onConnectTimeout, connectTimeoutMs)
       try {
         dial = dialBridge(
@@ -1156,12 +1181,19 @@ export async function runBridgeDaemon(cfg, opts = {}) {
 
   try {
     while (!stopped) {
-      log('info', `connecting ${cfg.bridgeUrl} (tls ecdh: ${describeCurve()})`, secrets)
-      await connectOnce()
+      log('info', `connecting ${new URL(cfg.bridgeUrl).origin}/_bridge (tls ecdh: ${describeCurve()})`, secrets)
+      const code = await connectOnce()
       if (stopped) break
       const delay = Math.min(backoffMaxMs, backoffBaseMs * 2 ** Math.min(reconnectAttempt++, 31))
-      const low = Math.max(1, delay * 0.8)
-      const high = Math.min(backoffMaxMs, delay * 1.2)
+      let window = [Math.max(1, delay * 0.8), Math.min(backoffMaxMs, delay * 1.2)]
+      if (code === CLOSE.UNAUTHORIZED) {
+        log('warn', 'auth rejected by relay (4001 unauthorized)', secrets)
+        window = unauthorizedBackoff
+      } else if (code === CLOSE.SUPERSEDED) {
+        log('warn', `bridge superseded by another connection for serverId=${cfg.serverId} (4009)`, secrets)
+        window = supersededBackoff
+      }
+      const [low, high] = window
       const wait = Math.round(low + (high - low) * random())
       log('info', `reconnect in ${wait}ms (attempt ${reconnectAttempt})`, secrets)
       await waitReconnect(wait)
