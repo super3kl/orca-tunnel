@@ -73,16 +73,23 @@ Multiplexed binary envelopes (`src/wire.mjs`) carry opaque Orca traffic. The aut
 
 ### 1. VPS relay (systemd)
 
-```sh
-# Fresh install (token required; 16–256 chars of A-Za-z0-9._~-)
-sudo bash deploy/vps/install-vps.sh --token 'your-long-random-token-here'
+For a fresh install, run this in Bash and enter a random token of 16–256 characters from `A-Za-z0-9._~-`. The prompt hides input and the subshell limits the export to this installation. Both installers still accept `--token`, which can expose the value in shell history and process arguments.
 
-# Preview without writing files
+```bash
 bash deploy/vps/install-vps.sh --dry-run
+(
+  read -rsp 'Token: ' ORCA_TUNNEL_TOKEN && echo &&
+  export ORCA_TUNNEL_TOKEN &&
+  sudo --preserve-env=ORCA_TUNNEL_TOKEN bash deploy/vps/install-vps.sh
+)
+```
 
-# Upgrade in place: preserve env, refresh code, npm ci, restart, curl /health
+To upgrade, use the same `--prefix` as the original install. Preview first. Both commands require an existing relay directory separate from the source checkout and the bridge. Older relay-only installs without `.orca-tunnel-component` are supported. If the check finds bridge files or unexpected top-level entries, review them and separate the installations before retrying.
+
+```sh
+sudo bash deploy/vps/install-vps.sh --upgrade --dry-run
+# Preserve the env file, install locked dependencies, restart and check /health
 sudo bash deploy/vps/install-vps.sh --upgrade
-bash deploy/vps/install-vps.sh --upgrade --dry-run
 ```
 
 Defaults: bind `127.0.0.1:8787`, prefix `/opt/orca-tunnel`, env file `/etc/orca-tunnel/orca-tunnel.env` (`0600`). Optional flags: `--prefix`, `--bind`, `--port`, `--ref TAG|BRANCH` (upgrade; defaults to newest `v*` tag, else `main`).
@@ -147,16 +154,18 @@ orca plugin dev watch .
 
 ### 3. Headless Linux bridge
 
-On a machine that already runs Orca’s local WebSocket (default port `6768`) but has no desktop UI:
+On a machine running Orca’s local WebSocket (default port `6768`) without a desktop UI, enter the same token at the Bash prompt. The two installers share a default prefix. Use a separate bridge directory as shown here if they run on the same host.
 
-```sh
-sudo bash deploy/bridge/install-bridge.sh \
-  --relay-host orca.example.com \
-  --server-id linux-node-1 \
-  --token 'your-long-random-token-here'
-
-# Preview
-bash deploy/bridge/install-bridge.sh --dry-run
+```bash
+bash deploy/bridge/install-bridge.sh --prefix /opt/orca-tunnel-bridge --dry-run
+(
+  read -rsp 'Token: ' ORCA_TUNNEL_TOKEN && echo &&
+  export ORCA_TUNNEL_TOKEN &&
+  sudo --preserve-env=ORCA_TUNNEL_TOKEN bash deploy/bridge/install-bridge.sh \
+    --prefix /opt/orca-tunnel-bridge \
+    --relay-host orca.example.com \
+    --server-id linux-node-1
+)
 ```
 
 Env file: `/etc/orca-tunnel/orca-tunnel-bridge.env` (`0600`; pass `--force` to overwrite). Unit: `orca-tunnel-bridge`. Optional: `--local-port`, `--prefix`. Env vars: `ORCA_TUNNEL_RELAY_HOST`, `ORCA_TUNNEL_SERVER_ID`, `ORCA_TUNNEL_TOKEN`, `ORCA_TUNNEL_LOCAL_PORT`, `ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK` (`1` only enables plaintext `ws://` on loopback), optional `ORCA_TUNNEL_TLS_ECDH_CURVE` (`auto` / `classic` / explicit curves).
@@ -251,26 +260,24 @@ Requires `Authorization: Bearer <ORCA_TUNNEL_TOKEN>` (constant-time SHA-256 comp
 
 ## Develop & verify
 
+CI runs on Node.js 22 and 24. It checks eight release versions, validates the deployment scripts and runs the relay, bridge, isolated VPS install and upgrade, QR and update checker tests. The upgrade tests create a temporary relay and simulate service management and network calls.
+
 ```sh
 # Plugin gates (requires Orca CLI / desktop host)
+npm ci --ignore-scripts
 orca plugin validate . --json
 orca plugin types .
-npx tsc -p .
+npx tsc -p . --noEmit --incremental false
 orca plugin test . --json
 orca plugin check . --json
 
-# Pure Node tests (no Orca binary; what CI runs)
-cd server && npm ci --ignore-scripts && cd ..
-node --test server/relay-server.test.mjs
-node --test deploy/bridge/bridge-daemon.test.mjs
-node --experimental-strip-types --test src/qr.test.ts
-
-# Installer syntax + dry-run
-bash -n deploy/vps/install-vps.sh
-bash deploy/vps/install-vps.sh --dry-run
-bash deploy/vps/install-vps.sh --upgrade --dry-run
-bash -n deploy/bridge/install-bridge.sh
-bash deploy/bridge/install-bridge.sh --dry-run
+# CI checks without Orca
+npm ci --prefix server --ignore-scripts
+npm run check:versions -- --test
+npm run test:pure
+(for script in deploy/vps/*.sh deploy/bridge/*.sh; do bash -n "$script" || exit 1; done)
+node --check deploy/bridge/upgrade-macos-bridge.mjs
+node --check deploy/bridge/upgrade-bridge-probe.mjs
 ```
 
 Do **not** commit `node_modules/` or `.orca/`.

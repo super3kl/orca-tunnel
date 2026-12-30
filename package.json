@@ -1,11 +1,14 @@
 {
   "name": "orca-tunnel",
   "version": "0.3.5",
+  "type": "module",
   "private": true,
   "description": "Orca Tunnel plugin + VPS relay server (dev tooling only at root)",
   "scripts": {
     "typecheck": "tsc -p .",
-    "test:server": "node --test server/relay-server.test.mjs"
+    "test:server": "node --test server/relay-server.test.mjs",
+    "test:pure": "node --test server/relay-server.test.mjs deploy/bridge/bridge-daemon.test.mjs deploy/vps/install-vps.test.mjs && node --experimental-strip-types --test src/qr.test.ts src/update-checker.test.ts",
+    "check:versions": "node scripts/check-versions.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
