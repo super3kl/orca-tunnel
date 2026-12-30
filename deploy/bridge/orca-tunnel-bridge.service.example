@@ -10,11 +10,23 @@ WorkingDirectory=/opt/orca-tunnel
 ExecStart=/usr/bin/node /opt/orca-tunnel/deploy/bridge/bridge-daemon.mjs
 Restart=on-failure
 RestartSec=3
-NoNewPrivileges=true
+
+# PID 1 reads the root-owned 0600 EnvironmentFile before dropping privileges.
+DynamicUser=yes
+NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-ReadWritePaths=/opt/orca-tunnel
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+ReadWritePaths=
+ReadOnlyPaths=/opt/orca-tunnel
 
 [Install]
 WantedBy=multi-user.target

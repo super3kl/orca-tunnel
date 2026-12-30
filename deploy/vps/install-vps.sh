@@ -10,6 +10,7 @@ ENV_DIR="/etc/orca-tunnel"
 ENV_FILE="${ENV_DIR}/orca-tunnel.env"
 SERVICE_NAME="orca-tunnel"
 TOKEN="${ORCA_TUNNEL_TOKEN:-}"
+unset ORCA_TUNNEL_TOKEN  # Keep the token out of child processes such as npm.
 BIND="${ORCA_TUNNEL_BIND:-127.0.0.1}"
 PORT="${ORCA_TUNNEL_PORT:-8787}"
 REF="${ORCA_TUNNEL_REF:-}"
@@ -22,7 +23,8 @@ Usage: install-vps.sh [--dry-run] [--upgrade] [--ref TAG|BRANCH|COMMIT]
                       [--prefix DIR] [--token TOKEN] [--bind HOST] [--port PORT]
 
 Installs (or upgrades) the orca-tunnel systemd unit.
-Requires ORCA_TUNNEL_TOKEN via --token or environment for fresh install.
+For fresh installs, set ORCA_TUNNEL_TOKEN (--token is also supported).
+--upgrade and its dry-run require an existing, dedicated relay directory.
 --upgrade preserves /etc/orca-tunnel/orca-tunnel.env, stages a new release,
 runs npm ci --omit=dev --ignore-scripts, switches atomically, restarts the
 unit, checks /health (ok+version), and rolls back on failure.
@@ -51,6 +53,63 @@ validate_path() {
     echo "error: invalid ${name}: unsafe characters" >&2
     exit 1
   fi
+}
+
+# A whole-directory swap is safe only for a dedicated relay installation.
+# Resolve trailing slashes and /./ before lstat so they cannot hide a symlink
+# or put the staging and backup siblings inside the live directory.
+check_upgrade_prefix() {
+  node - "$PREFIX" "$REPO_ROOT" <<'NODE'
+const fs = require('node:fs')
+const path = require('node:path')
+const prefix = path.resolve(process.argv[2])
+const repo = fs.realpathSync(process.argv[3])
+const stat = file => fs.lstatSync(file, { throwIfNoEntry: false })
+function refuse(reason) {
+  console.error('error: refusing to replace ' + prefix + ': ' + reason)
+  process.exit(1)
+}
+
+if (path.dirname(prefix) === '/') refuse('root and top-level directories are unsafe')
+const target = stat(prefix)
+if (target?.isSymbolicLink()) refuse('prefix is a symbolic link')
+if (!target?.isDirectory()) refuse('expected an existing relay directory')
+const real = fs.realpathSync(prefix)
+if (path.dirname(real) === '/') refuse('root and top-level directories are unsafe')
+if (real === repo || real.startsWith(repo + '/') || repo.startsWith(real + '/')) {
+  refuse('prefix overlaps the source repository')
+}
+
+const entries = fs.readdirSync(real)
+const isDir = name => stat(path.join(real, name))?.isDirectory()
+const dirs = ['.', 'server', 'src']
+if (isDir('deploy')) dirs.push('deploy/bridge')
+for (const dir of dirs) {
+  if (!isDir(dir)) continue
+  if (stat(path.join(real, dir, 'bridge-daemon.mjs')) || stat(path.join(real, dir, 'orca-tunnel-bridge.env'))) {
+    refuse('bridge files found. Install the bridge and relay in separate directories')
+  }
+}
+const marker = '.orca-tunnel-component'
+for (const name of entries) {
+  if (!['server', 'src', marker].includes(name)) {
+    refuse('unexpected entry ' + JSON.stringify(name) + '. Review and move unrelated files manually before upgrading')
+  }
+}
+if (entries.includes(marker)) {
+  const file = path.join(real, marker)
+  const info = stat(file)
+  if (!info?.isFile() || info.size > 6 || !/^relay\n?$/.test(fs.readFileSync(file, 'utf8'))) {
+    refuse('invalid component marker. Expected a dedicated relay directory')
+  }
+}
+for (const file of ['server/relay-server.mjs', 'src/wire.mjs']) {
+  if (!isDir(path.dirname(file)) || !stat(path.join(real, file))?.isFile()) {
+    refuse('missing or linked relay file ' + file)
+  }
+}
+process.stdout.write(prefix)
+NODE
 }
 
 validate_token() {
@@ -173,6 +232,27 @@ run() {
   fi
 }
 
+install_relay_files() {
+  local source="$1" dest="$2" file marker
+  for file in src/wire.mjs server/relay-server.mjs server/package.json server/package-lock.json; do
+    if [[ ! -s "$source/$file" ]]; then
+      echo "error: missing required file $source/$file" >&2
+      exit 1
+    fi
+    run cp "$source/$file" "$dest/$file"
+  done
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "+ npm ci --omit=dev --ignore-scripts in $dest/server"
+    echo "+ write $dest/.orca-tunnel-component (relay, mode 0444)"
+    return
+  fi
+  (cd "$dest/server" && npm ci --omit=dev --ignore-scripts)
+  marker="$(mktemp "$dest/.orca-tunnel-component.XXXXXX")"
+  printf 'relay\n' >"$marker"
+  chmod 0444 "$marker"
+  mv -f "$marker" "$dest/.orca-tunnel-component"
+}
+
 resolve_ref_after_fetch() {
   if [[ -n "$REF" ]]; then
     printf '%s' "$REF"
@@ -252,6 +332,7 @@ echo "  prefix: ${PREFIX}"
 echo "  env:    ${ENV_FILE}"
 
 if [[ "$UPGRADE" -eq 1 ]]; then
+  PREFIX="$(check_upgrade_prefix)"
   if [[ ! -f "$ENV_FILE" && "$DRY_RUN" -eq 0 ]]; then
     echo "error: missing ${ENV_FILE}; refuse upgrade without existing env" >&2
     exit 1
@@ -289,6 +370,7 @@ if [[ "$UPGRADE" -eq 1 ]]; then
     echo "+ resolve ${ACTIVE_REF} to commit (fail closed)"
     echo "+ stage release under ${PREFIX}.staging.*"
     echo "+ npm ci --omit=dev --ignore-scripts in staging"
+    echo "+ write staging/.orca-tunnel-component (relay, mode 0444)"
     echo "+ read expected version from staging server/package.json"
     echo "+ backup live ${PREFIX} + unit; rename-based switch"
     echo "+ systemctl restart ${SERVICE_NAME}"
@@ -391,33 +473,19 @@ if [[ "$UPGRADE" -eq 1 ]]; then
     src/wire.mjs server/relay-server.mjs server/package.json server/package-lock.json \
     | tar -x -C "$TMP_TREE"
 
-  cp "$TMP_TREE/src/wire.mjs" "$STAGING/src/wire.mjs"
-  cp "$TMP_TREE/server/relay-server.mjs" "$STAGING/server/relay-server.mjs"
-  cp "$TMP_TREE/server/package.json" "$STAGING/server/package.json"
-  if [[ -f "$TMP_TREE/server/package-lock.json" ]]; then
-    cp "$TMP_TREE/server/package-lock.json" "$STAGING/server/package-lock.json"
-  fi
+  install_relay_files "$TMP_TREE" "$STAGING"
   rm -rf "$TMP_TREE"
   TMP_TREE=""
 
-  for f in "$STAGING/src/wire.mjs" "$STAGING/server/relay-server.mjs" "$STAGING/server/package.json"; do
-    if [[ ! -s "$f" ]]; then
-      echo "error: staging missing required file $f" >&2
-      exit 1
-    fi
-  done
-
-  (cd "$STAGING/server" && npm ci --omit=dev --ignore-scripts)
-
   # Expected version from the staged package; fall back to env/default when absent.
-  if ! EXPECTED_VERSION="$(node -e '
+  if staged_version="$(node -e '
     const fs = require("fs");
     let p = {};
     try { p = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { process.exit(1); }
     if (typeof p.version === "string" && p.version.length > 0) process.stdout.write(p.version);
     else process.exit(2);
   ' "$STAGING/server/package.json")"; then
-    EXPECTED_VERSION="${ORCA_TUNNEL_EXPECTED_VERSION:-0.3.5}"
+    EXPECTED_VERSION="$staged_version"
   fi
   echo "  expect: ${EXPECTED_VERSION}"
 
@@ -429,13 +497,13 @@ if [[ "$UPGRADE" -eq 1 ]]; then
     fi
   fi
 
-  if [[ -d "$PREFIX" ]]; then
-    if ! mv "$PREFIX" "$BACKUP"; then
-      echo "error: failed to move live prefix aside" >&2
-      exit 1
-    fi
-    OLD_MOVED=1
+  # Fetch and npm ci may have taken a while. Check again immediately before moving.
+  check_upgrade_prefix >/dev/null
+  if ! mv "$PREFIX" "$BACKUP"; then
+    echo "error: failed to move live prefix aside" >&2
+    exit 1
   fi
+  OLD_MOVED=1
 
   if ! mv "$STAGING" "$PREFIX"; then
     echo "error: failed to install staging into ${PREFIX}" >&2
@@ -489,16 +557,7 @@ echo "  bind:   ${BIND}:${PORT}"
 run mkdir -p "$PREFIX" "$ENV_DIR"
 run mkdir -p "$PREFIX/server" "$PREFIX/src"
 
-if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "+ cp ${REPO_ROOT}/src/wire.mjs ${PREFIX}/src/wire.mjs"
-  echo "+ cp ${REPO_ROOT}/server/relay-server.mjs ${PREFIX}/server/relay-server.mjs"
-  echo "+ cp ${REPO_ROOT}/server/package.json ${PREFIX}/server/package.json"
-else
-  cp "${REPO_ROOT}/src/wire.mjs" "${PREFIX}/src/wire.mjs"
-  cp "${REPO_ROOT}/server/relay-server.mjs" "${PREFIX}/server/relay-server.mjs"
-  cp "${REPO_ROOT}/server/package.json" "${PREFIX}/server/package.json"
-  (cd "${PREFIX}/server" && npm install --omit=dev --ignore-scripts)
-fi
+install_relay_files "$REPO_ROOT" "$PREFIX"
 
 ENV_CONTENT=$(cat <<EOF
 ORCA_TUNNEL_BIND=${BIND}

@@ -7,16 +7,20 @@ on:
 
 jobs:
   check:
-    name: Node relay / bridge / QR + installer dry-run
+    name: Node ${{ matrix.node }} tests and deployment checks
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: server/package-lock.json
 
@@ -24,19 +28,24 @@ jobs:
         working-directory: server
         run: npm ci --ignore-scripts
 
-      - name: Run pure Node tests (no Orca host)
-        run: |
-          node --test server/relay-server.test.mjs
-          node --test deploy/bridge/bridge-daemon.test.mjs
-          node --experimental-strip-types --test src/qr.test.ts
+      - name: Check release versions and test drift detection
+        run: node scripts/check-versions.mjs --test
 
-      - name: Validate VPS installer
+      - name: Check deployment scripts
         run: |
           bash -n deploy/vps/install-vps.sh
-          bash deploy/vps/install-vps.sh --dry-run
-          bash deploy/vps/install-vps.sh --upgrade --dry-run
-
-      - name: Validate bridge installer
-        run: |
+          bash -n deploy/vps/mss-clamp.example.sh
           bash -n deploy/bridge/install-bridge.sh
-          bash deploy/bridge/install-bridge.sh --dry-run
+          bash -n deploy/bridge/upgrade-macos-bridge.sh
+          node --check deploy/bridge/upgrade-macos-bridge.mjs
+          node --check deploy/bridge/upgrade-bridge-probe.mjs
+
+      - name: Preview fresh installs
+        run: |
+          root="$(mktemp -d)"
+          trap 'rmdir "$root"' EXIT
+          bash deploy/vps/install-vps.sh --prefix "$root/relay" --dry-run
+          bash deploy/bridge/install-bridge.sh --prefix "$root/bridge" --dry-run
+
+      - name: Test relay, bridge, isolated VPS upgrades, QR and update checker
+        run: npm run test:pure

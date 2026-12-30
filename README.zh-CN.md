@@ -73,16 +73,23 @@ flowchart LR
 
 ### 1. VPS 中继（systemd）
 
-```sh
-# 全新安装（必须提供 token；长度 16–256，字符集 A-Za-z0-9._~-）
-sudo bash deploy/vps/install-vps.sh --token 'your-long-random-token-here'
+全新安装时，在 Bash 中执行以下命令，按提示输入 16–256 位随机 token（字符集 `A-Za-z0-9._~-`）。输入时不回显，导出的变量仅在安装子 Shell 中生效。两个安装脚本仍兼容 `--token`，但直接传参可能让凭据出现在 Shell 历史和进程参数中。
 
-# 仅预览，不写文件
+```bash
 bash deploy/vps/install-vps.sh --dry-run
+(
+  read -rsp 'Token: ' ORCA_TUNNEL_TOKEN && echo &&
+  export ORCA_TUNNEL_TOKEN &&
+  sudo --preserve-env=ORCA_TUNNEL_TOKEN bash deploy/vps/install-vps.sh
+)
+```
 
-# 原地升级：保留 env、刷新代码、npm ci、重启、curl /health
+升级时沿用初装的 `--prefix`，先预演再执行。两条命令都会检查现有中继目录，要求它与源码仓库和桥接目录相互独立。没有 `.orca-tunnel-component` 标识的旧版独占中继目录仍可升级。如发现桥接文件或未知顶层条目，请先人工核对并分离目录，再重试。
+
+```sh
+sudo bash deploy/vps/install-vps.sh --upgrade --dry-run
+# 保留环境文件，按锁文件安装依赖，重启服务并检查 /health
 sudo bash deploy/vps/install-vps.sh --upgrade
-bash deploy/vps/install-vps.sh --upgrade --dry-run
 ```
 
 默认：绑定 `127.0.0.1:8787`，安装前缀 `/opt/orca-tunnel`，环境文件 `/etc/orca-tunnel/orca-tunnel.env`（权限 `0600`）。可选参数：`--prefix`、`--bind`、`--port`、`--ref TAG|BRANCH`（升级时用；默认最新 `v*` 标签，否则 `main`）。
@@ -147,16 +154,18 @@ orca plugin dev watch .
 
 ### 3. 无头 Linux 节点桥接
 
-在已运行 Orca 本机 WebSocket（默认端口 `6768`）但无桌面 UI 的机器上：
+在已运行 Orca 本机 WebSocket（默认端口 `6768`）但无桌面 UI 的机器上，按 Bash 提示输入与中继相同的 token。两个安装脚本共用默认前缀，同机部署时请像下面这样为桥接指定独立目录。
 
-```sh
-sudo bash deploy/bridge/install-bridge.sh \
-  --relay-host orca.example.com \
-  --server-id linux-node-1 \
-  --token 'your-long-random-token-here'
-
-# 预览
-bash deploy/bridge/install-bridge.sh --dry-run
+```bash
+bash deploy/bridge/install-bridge.sh --prefix /opt/orca-tunnel-bridge --dry-run
+(
+  read -rsp 'Token: ' ORCA_TUNNEL_TOKEN && echo &&
+  export ORCA_TUNNEL_TOKEN &&
+  sudo --preserve-env=ORCA_TUNNEL_TOKEN bash deploy/bridge/install-bridge.sh \
+    --prefix /opt/orca-tunnel-bridge \
+    --relay-host orca.example.com \
+    --server-id linux-node-1
+)
 ```
 
 环境文件：`/etc/orca-tunnel/orca-tunnel-bridge.env`（`0600`；覆盖需加 `--force`）。单元名：`orca-tunnel-bridge`。可选：`--local-port`、`--prefix`。环境变量：`ORCA_TUNNEL_RELAY_HOST`、`ORCA_TUNNEL_SERVER_ID`、`ORCA_TUNNEL_TOKEN`、`ORCA_TUNNEL_LOCAL_PORT`、`ORCA_TUNNEL_ALLOW_INSECURE_LOOPBACK`（仅当为 `1` 时允许回环明文 `ws://`），以及可选 `ORCA_TUNNEL_TLS_ECDH_CURVE`（`auto` / `classic` / 显式曲线）。
@@ -251,26 +260,24 @@ iptables -t mangle -C OUTPUT -p tcp --sport 443 --tcp-flags SYN,RST SYN -j TCPMS
 
 ## 开发与验证
 
+CI 在 Node.js 22 和 24 上校验 8 处发布版本、检查部署脚本，并运行中继、桥接、VPS 隔离安装与升级、二维码和更新检查测试。升级测试会在临时目录中创建中继，并模拟服务管理和网络调用。
+
 ```sh
 # 插件门禁（需要 Orca CLI / 桌面宿主）
+npm ci --ignore-scripts
 orca plugin validate . --json
 orca plugin types .
-npx tsc -p .
+npx tsc -p . --noEmit --incremental false
 orca plugin test . --json
 orca plugin check . --json
 
-# 纯 Node 测试（无 Orca 二进制；与 CI 一致）
-cd server && npm ci --ignore-scripts && cd ..
-node --test server/relay-server.test.mjs
-node --test deploy/bridge/bridge-daemon.test.mjs
-node --experimental-strip-types --test src/qr.test.ts
-
-# 安装脚本语法检查与 dry-run
-bash -n deploy/vps/install-vps.sh
-bash deploy/vps/install-vps.sh --dry-run
-bash deploy/vps/install-vps.sh --upgrade --dry-run
-bash -n deploy/bridge/install-bridge.sh
-bash deploy/bridge/install-bridge.sh --dry-run
+# 无需 Orca 的 CI 检查
+npm ci --prefix server --ignore-scripts
+npm run check:versions -- --test
+npm run test:pure
+(for script in deploy/vps/*.sh deploy/bridge/*.sh; do bash -n "$script" || exit 1; done)
+node --check deploy/bridge/upgrade-macos-bridge.mjs
+node --check deploy/bridge/upgrade-bridge-probe.mjs
 ```
 
 请勿提交 `node_modules/` 或 `.orca/`。
