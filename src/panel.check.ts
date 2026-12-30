@@ -170,6 +170,11 @@ export default defineCheck({
     }
   },
   mobileQr: {
+    persisted: {
+      plugin: {
+        'orcaTunnel.activeTab': 'pairing'
+      }
+    },
     storage: {
       'orcaTunnel.config': {
         relayHost: 'orca.example.com',
@@ -257,6 +262,89 @@ export default defineCheck({
         fetchedAt: NOW,
         serverUpgradeRequired: true,
         statusCode: 404
+      }
+    }
+  },
+  settings: {
+    persisted: {
+      plugin: {
+        'orcaTunnel.activeTab': 'settings'
+      }
+    },
+    storage: {
+      'orcaTunnel.config': {
+        relayHost: 'orca.example.com',
+        serverId: 'desk-1',
+        localOrcaPort: 6768,
+        localOrcaPath: '/',
+        autoConnect: false,
+        heartbeatIntervalMs: 20_000,
+        locale: 'en'
+      }
+    },
+    secrets: {
+      'orcaTunnel.token': 'configured-token-0123456789'
+    },
+    settings: {
+      relayHost: 'orca.example.com',
+      serverId: 'desk-1',
+      localOrcaPort: 6768,
+      autoConnect: false
+    },
+    requests: {
+      'orcaTunnel.getUpdates': github
+    }
+  },
+  diagnostics: {
+    persisted: {
+      plugin: {
+        'orcaTunnel.activeTab': 'diagnostics'
+      }
+    },
+    storage: {
+      'orcaTunnel.config': {
+        relayHost: 'orca.example.com',
+        serverId: 'desk-1',
+        localOrcaPort: 6768,
+        localOrcaPath: '/',
+        autoConnect: false,
+        heartbeatIntervalMs: 20_000,
+        locale: 'zh-CN'
+      }
+    },
+    secrets: {
+      'orcaTunnel.token': 'configured-token-0123456789'
+    },
+    settings: {
+      relayHost: 'orca.example.com',
+      serverId: 'desk-1',
+      localOrcaPort: 6768,
+      autoConnect: false
+    },
+    requests: {
+      'orcaTunnel.getUpdates': github,
+      'orcaTunnel.diagnose': {
+        ok: true,
+        checkedAt: NOW,
+        pluginVersion: PLUGIN_VERSION,
+        items: [
+          { id: 'config', status: 'ok', messageCode: 'diagnose.configOk' },
+          {
+            id: 'health',
+            status: 'ok',
+            messageCode: 'diagnose.healthOk',
+            messageParams: { remote: PLUGIN_VERSION, local: PLUGIN_VERSION },
+            latencyMs: 14,
+            remoteVersion: PLUGIN_VERSION
+          },
+          { id: 'auth', status: 'ok', messageCode: 'diagnose.authOk' },
+          {
+            id: 'localOrca',
+            status: 'ok',
+            messageCode: 'diagnose.localOk',
+            messageParams: { port: 6768 }
+          }
+        ]
       }
     }
   }
