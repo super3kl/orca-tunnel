@@ -22,6 +22,7 @@ import {
   clientEndpointFor,
   isLoopbackHostname,
   PLUGIN_VERSION,
+  relayTarget,
   type BridgeState,
   type BridgeStatus,
   type ErrorParams,
@@ -54,6 +55,8 @@ export type BridgeClientOptions = {
   webSocketFactory?: WebSocketFactory
   onStateChange?: (state: BridgeState) => void
   now?: () => number
+  monotonicNow?: () => number
+  random?: () => number
   authTimeoutMs?: number
   softDeathMs?: number
   maxEarlyFrames?: number
@@ -489,6 +492,8 @@ export class BridgeClient {
   private readonly usesCustomFactory: boolean
   private readonly onStateChange?: (state: BridgeState) => void
   private readonly now: () => number
+  private readonly monotonicNow: () => number
+  private readonly random: () => number
   private readonly authTimeoutMs: number
   private readonly softDeathMs: number
   private readonly maxEarlyFrames: number
@@ -501,6 +506,7 @@ export class BridgeClient {
   private status: BridgeStatus = 'stopped'
   private latencyMs: number | null = null
   private connectedAt: number | null = null
+  private authenticated: Pick<RelayConfig, 'relayHost' | 'serverId'> | null = null
   private lastError: string | null = null
   private lastErrorCode: MessageKey | null = null
   private lastErrorParams: ErrorParams | null = null
@@ -520,9 +526,16 @@ export class BridgeClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private authTimer: ReturnType<typeof setTimeout> | null = null
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
-  private softDeathTimer: ReturnType<typeof setTimeout> | null = null
-  private awaitingPong = false
-  private lastPingTs: number | null = null
+  private pongDeadline: ReturnType<typeof setTimeout> | null = null
+  private lastPingTs = 0
+  private probe: {
+    ts: number
+    sentAt: number
+    promise: Promise<number | null>
+    resolve: (rtt: number | null) => void
+    timeout?: ReturnType<typeof setTimeout>
+    expired: boolean
+  } | null = null
   /** Settles the in-flight openBridge promise exactly once on teardown/cancel. */
   private pendingOpenSettle: (() => void) | null = null
   /** OPEN-local close-grace timers retained after session map delete (C2). */
@@ -531,12 +544,14 @@ export class BridgeClient {
   private pendingPreOpenTimeout = false
 
   constructor(options: BridgeClientOptions) {
-    this.config = options.config
+    this.config = { ...options.config }
     this.token = options.token
     this.usesCustomFactory = Boolean(options.webSocketFactory)
     this.wsFactory = options.webSocketFactory ?? defaultFactory
     this.onStateChange = options.onStateChange
     this.now = options.now ?? Date.now
+    this.monotonicNow = options.monotonicNow ?? (() => performance.now())
+    this.random = options.random ?? Math.random
     this.authTimeoutMs = options.authTimeoutMs ?? 8000
     this.softDeathMs = options.softDeathMs ?? Math.max(options.config.heartbeatIntervalMs * 2.5, 15_000)
     this.maxEarlyFrames = options.maxEarlyFrames ?? 64
@@ -550,6 +565,7 @@ export class BridgeClient {
   getState(): BridgeState {
     return {
       status: this.status,
+      authenticated: this.authenticated && { ...this.authenticated },
       config: { ...this.config },
       hasToken: this.token.length > 0,
       configGen: 0,
@@ -561,42 +577,44 @@ export class BridgeClient {
       lastErrorCode: this.lastErrorCode,
       lastErrorParams: this.lastErrorParams,
       lastErrorDetail: this.lastErrorDetail,
-      clientEndpoint: clientEndpointFor(this.config),
+      clientEndpoint: clientEndpointFor(this.authenticated ?? this.config),
       logs: this.logs.slice()
     }
   }
 
-  updateConfig(config: RelayConfig): void {
-    const prevHost = this.config.relayHost
-    const hostChanged = config.relayHost !== prevHost
-    this.config = config
-    // Host/config changes must not carry PMTU streak or tip across targets.
-    this.resetPmtuTimeoutStreak(true)
-
-    if (
-      hostChanged &&
-      !this.disposed &&
-      !this.intentionalStop &&
-      (this.status === 'starting' || this.status === 'reconnecting' || this.status === 'connected')
-    ) {
-      // Mid-handshake / live switch: bump generation, drop the old socket, redial immediately.
-      const gen = ++this.opGen
+  /** Apply a committed snapshot. A different target needs an explicit credential. */
+  updateConfig(config: RelayConfig, token?: string): void {
+    if (this.disposed) return
+    const targetChanged = relayTarget(config) !== relayTarget(this.config)
+    const nextToken = token ?? (targetChanged ? '' : this.token)
+    const identityChanged = targetChanged || config.serverId !== this.config.serverId || nextToken !== this.token
+    const running = this.status === 'starting' || this.status === 'reconnecting' || this.status === 'connected'
+    if (identityChanged) {
+      // Invalidate callbacks and stop the old identity before publishing a new one.
+      this.intentionalStop = true
+      this.opGen++
       this.clearReconnectTimer()
-      this.teardownBridge('host-switch')
-      this.connectedAt = null
-      this.latencyMs = null
+      this.teardownBridge('disconnect')
       this.reconnectAttempt = 0
+      this.resetPmtuTimeoutStreak(true)
+    }
+    this.config = { ...config }
+    this.token = nextToken
+    if (!identityChanged) {
+      this.emit()
+    } else if (running && nextToken) {
+      this.intentionalStop = false
+      const gen = this.opGen
       this.setStatus('starting', null)
       void this.openBridge(gen)
-      return
+    } else {
+      this.setStatus('stopped', null)
     }
-
-    this.emit()
   }
 
   setToken(token: string): void {
-    this.token = token
-    this.emit()
+    if (!token && !this.token) void this.disconnect()
+    else this.updateConfig(this.config, token)
   }
 
   private resetPmtuTimeoutStreak(clearHint = false): void {
@@ -657,6 +675,7 @@ export class BridgeClient {
     this.clearReconnectTimer()
     this.resetPmtuTimeoutStreak(true)
     this.teardownBridge('dispose')
+    this.token = ''
     // C2: sessions already removed may still hold close-grace timers — clear/force-abort all.
     this.clearAllPendingCloseGrace(true)
     this.connectedAt = null
@@ -668,10 +687,12 @@ export class BridgeClient {
     this.status = 'stopped'
   }
 
-  /** On-demand app-level ping for UI "Test Latency". */
-  ping(): void {
-    if (!this.bridge || this.bridge.readyState !== WS_OPEN || this.status !== 'connected') return
-    this.sendPing()
+  /** Manual callers share a probe (including a periodic one) and its first UI deadline. */
+  ping(timeoutMs = 3000): Promise<number | null> {
+    if (!this.bridge || this.bridge.readyState !== WS_OPEN || this.status !== 'connected') {
+      return Promise.resolve(null)
+    }
+    return this.sendPing(timeoutMs)
   }
 
   private async openBridge(gen: number): Promise<void> {
@@ -728,9 +749,8 @@ export class BridgeClient {
     await new Promise<void>((resolve) => {
       let settled = false
       let opened = false
-      // Bind this dial to the target host + generation so stale timeouts cannot cross hosts.
-      const dialHost = this.config.relayHost
-      const dialGen = gen
+      // Every credential or identity change invalidates this generation before mutating config.
+      const serverId = this.config.serverId
       this.pendingPreOpenTimeout = false
       const finish = () => {
         if (settled) return
@@ -740,8 +760,7 @@ export class BridgeClient {
       }
       this.pendingOpenSettle = finish
 
-      const isStaleDial = () =>
-        dialGen !== this.opGen || dialHost !== this.config.relayHost
+      const isStaleDial = () => gen !== this.opGen || this.bridge !== ws
 
       this.authTimer = setTimeout(() => {
         if (isStaleDial()) {
@@ -763,7 +782,7 @@ export class BridgeClient {
       }, this.authTimeoutMs)
 
       ws.onopen = () => {
-        if (isStaleDial() || this.bridge !== ws) return
+        if (isStaleDial()) return
         opened = true
         this.pendingPreOpenTimeout = false
         try {
@@ -778,7 +797,7 @@ export class BridgeClient {
               type: 'auth',
               v: 1,
               token: this.token,
-              serverId: this.config.serverId,
+              serverId,
               meta: {
                 platform,
                 version: PLUGIN_VERSION,
@@ -794,7 +813,7 @@ export class BridgeClient {
       }
 
       ws.onmessage = (ev) => {
-        if (isStaleDial() || this.bridge !== ws) return
+        if (isStaleDial()) return
         void this.onBridgeMessage(ws, gen, ev.data).then((authed) => {
           if (authed) finish()
         })
@@ -806,19 +825,15 @@ export class BridgeClient {
       }
 
       ws.onclose = (ev) => {
+        if (isStaleDial()) return finish()
         if (this.authTimer) {
           clearTimeout(this.authTimer)
           this.authTimer = null
         }
         const preOpenTimeout = this.pendingPreOpenTimeout && !opened
         this.pendingPreOpenTimeout = false
-        if (isStaleDial()) {
-          // Superseded by host-switch redial — do not reconnect or count PMTU.
-          if (this.bridge === ws) this.bridge = null
-          return finish()
-        }
-        if (this.bridge === ws) this.bridge = null
-        this.handleBridgeClose(gen, ev.code, ev.reason, preOpenTimeout, dialHost)
+        this.bridge = null
+        this.handleBridgeClose(gen, ev.code, ev.reason, preOpenTimeout, this.config.relayHost)
         finish()
       }
     })
@@ -907,8 +922,13 @@ export class BridgeClient {
         this.authTimer = null
       }
       if (gen !== this.opGen) return false
+      if (m.serverId !== undefined && m.serverId !== this.config.serverId) {
+        closeQuiet(ws, CLOSE.UNAUTHORIZED, 'unexpected serverId')
+        return false
+      }
       this.reconnectAttempt = 0
       this.resetPmtuTimeoutStreak(false)
+      this.authenticated = { relayHost: this.config.relayHost, serverId: this.config.serverId }
       this.connectedAt = this.now()
       this.lastError = null
       this.setStatus('connected', null)
@@ -1174,6 +1194,7 @@ export class BridgeClient {
     session: Session,
     opts: {
       notifyRelay: boolean
+      silent?: boolean
       code?: number
       reason?: string
       abortTransport?: boolean
@@ -1246,7 +1267,7 @@ export class BridgeClient {
       }
     }
 
-    this.emit()
+    if (!opts.silent) this.emit()
   }
 
   private clearSessionCloseGrace(session: Session): void {
@@ -1285,6 +1306,7 @@ export class BridgeClient {
   ): void {
     this.finalizeLocalSession(session, {
       notifyRelay: false,
+      silent: true, // The bridge publishes one consistent snapshot after all sessions are closed.
       code,
       reason,
       forceAbort: opts.forceAbort
@@ -1306,22 +1328,59 @@ export class BridgeClient {
     }
   }
 
-  private sendPing(): void {
-    const ts = this.now()
-    this.lastPingTs = ts
-    this.awaitingPong = true
-    this.sendBinary(makePingHeader(ts))
-    this.armSoftDeath()
+  private sendPing(timeoutMs?: number): Promise<number | null> {
+    let probe = this.probe
+    if (!probe || probe.expired) {
+      // Make timestamps unique even for two sends in one clock tick or after a clock adjustment.
+      this.lastPingTs = Math.max(this.now(), this.lastPingTs + 1)
+      let resolve!: (rtt: number | null) => void
+      const promise = new Promise<number | null>(done => { resolve = done })
+      probe = this.probe = {
+        ts: this.lastPingTs, sentAt: this.monotonicNow(), promise, resolve, expired: false
+      }
+      // A short UI timeout must neither kill the socket nor extend its liveness deadline.
+      if (!this.pongDeadline) {
+        const interval = this.config.heartbeatIntervalMs
+        const soft = interval <= 0 || this.softDeathMs < interval
+        this.pongDeadline = setTimeout(() => {
+          this.log('warn', soft ? 'Soft-death timeout; reconnecting' : 'Heartbeat pong timeout; reconnecting')
+          if (soft) this.forceReconnect('soft-death timeout', 'bridge.errSoftDeathTimeout')
+          else this.forceReconnect('heartbeat timeout', 'bridge.errHeartbeatTimeout')
+        }, soft ? this.softDeathMs : interval)
+      }
+      this.sendBinary(makePingHeader(probe.ts))
+    }
+    if (timeoutMs != null && !probe.timeout && this.probe === probe) {
+      probe.timeout = setTimeout(() => {
+        if (this.probe !== probe) return
+        probe.expired = true
+        this.latencyMs = null
+        probe.resolve(null)
+        this.emit()
+      }, timeoutMs)
+    }
+    return probe.promise
+  }
+
+  private finishProbe(rtt: number | null): void {
+    if (this.pongDeadline) clearTimeout(this.pongDeadline)
+    this.pongDeadline = null
+    const probe = this.probe
+    this.probe = null
+    if (!probe) return
+    clearTimeout(probe.timeout)
+    probe.resolve(rtt)
   }
 
   private onPong(header: WireHeader): void {
-    this.awaitingPong = false
-    this.clearSoftDeath()
-    const ts = typeof header.ts === 'number' ? header.ts : this.lastPingTs
-    if (typeof ts === 'number') {
-      this.latencyMs = Math.max(0, this.now() - ts)
-      this.emit()
-    }
+    const probe = this.probe
+    if (!probe || (header.ts !== undefined && header.ts !== probe.ts)) return
+    // Legacy replies without a timestamp only establish liveness.
+    this.latencyMs = header.ts === undefined || probe.expired
+      ? null
+      : Math.max(0, Math.round(this.monotonicNow() - probe.sentAt))
+    this.finishProbe(this.latencyMs)
+    this.emit()
   }
 
   private startHeartbeat(): void {
@@ -1329,39 +1388,14 @@ export class BridgeClient {
     const interval = this.config.heartbeatIntervalMs
     if (interval <= 0) return
     this.heartbeatTimer = setInterval(() => {
-      if (this.status !== 'connected') return
-      if (this.awaitingPong) {
-        this.log('warn', 'Heartbeat pong timeout; reconnecting')
-        this.forceReconnect('heartbeat timeout', 'bridge.errHeartbeatTimeout')
-        return
-      }
-      this.sendPing()
+      if (this.status === 'connected' && !this.probe) void this.sendPing()
     }, interval)
   }
 
   private stopHeartbeat(): void {
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer)
-      this.heartbeatTimer = null
-    }
-    this.clearSoftDeath()
-    this.awaitingPong = false
-  }
-
-  private armSoftDeath(): void {
-    this.clearSoftDeath()
-    this.softDeathTimer = setTimeout(() => {
-      if (!this.awaitingPong) return
-      this.log('warn', 'Soft-death timeout; reconnecting')
-      this.forceReconnect('soft-death timeout', 'bridge.errSoftDeathTimeout')
-    }, this.softDeathMs)
-  }
-
-  private clearSoftDeath(): void {
-    if (this.softDeathTimer) {
-      clearTimeout(this.softDeathTimer)
-      this.softDeathTimer = null
-    }
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer)
+    this.heartbeatTimer = null
+    this.finishProbe(null)
   }
 
   private forceReconnect(reason: string, errorCode: MessageKey): void {
@@ -1380,6 +1414,7 @@ export class BridgeClient {
     dialHost: string | null = null
   ): void {
     this.stopHeartbeat()
+    this.authenticated = null
     // Bridge is gone — force-abort locals (no close-grace orphan timers).
     this.closeAllSessions(true)
     this.connectedAt = null
@@ -1450,8 +1485,9 @@ export class BridgeClient {
     const detail = showPmtu ? errorDetail ?? reason : errorDetail
     this.setStatus('reconnecting', reason, code, errorParams, detail)
     const exp = Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** Math.min(attempt, 8))
-    const jitter = Math.floor(Math.random() * Math.max(100, exp * 0.2))
-    const delay = Math.min(this.backoffMaxMs, exp + jitter)
+    const low = exp === this.backoffMaxMs ? Math.ceil(exp * 0.8) : exp
+    const high = Math.min(this.backoffMaxMs, exp + Math.max(100, exp * 0.2))
+    const delay = Math.round(low + this.random() * (high - low))
     this.log('info', `Reconnecting in ${delay}ms (${reason})`)
     if (showPmtu) {
       this.log(
@@ -1496,6 +1532,9 @@ export class BridgeClient {
       this.authTimer = null
     }
     this.stopHeartbeat()
+    this.authenticated = null
+    this.connectedAt = null
+    this.latencyMs = null
     const forceAbort = why === 'dispose' || why === 'disconnect'
     this.closeAllSessions(forceAbort)
     if (forceAbort) this.clearAllPendingCloseGrace(true)

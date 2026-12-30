@@ -7,7 +7,7 @@ import { homedir, hostname, platform } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { BridgeClient } from './bridge-client.ts'
+import { BridgeClient, type WebSocketFactory } from './bridge-client.ts'
 import {
   formatLocalizedError,
   resolveLocale,
@@ -30,6 +30,7 @@ import {
   localizeFleetResult,
   normalizeConfig,
   parseRelayAuthority,
+  relayTarget,
   DEFAULT_PLUGIN_KEY,
   MIN_COMPAT_SERVER_VERSION,
   PLUGIN_KEY,
@@ -72,7 +73,6 @@ function beginPairingRequest(): {
   activation: number
   relayHost: string
   serverId: string
-  token: string
 } {
   const gen = ++pairingGen
   return {
@@ -80,8 +80,7 @@ function beginPairingRequest(): {
     epoch: pairingEpoch,
     activation: activationGen,
     relayHost: config.relayHost,
-    serverId: config.serverId,
-    token
+    serverId: config.serverId
   }
 }
 
@@ -91,7 +90,6 @@ function isPairingRequestCurrent(req: {
   activation: number
   relayHost: string
   serverId: string
-  token: string
 }): boolean {
   return (
     !disposed &&
@@ -99,8 +97,7 @@ function isPairingRequestCurrent(req: {
     req.epoch === pairingEpoch &&
     req.activation === activationGen &&
     req.relayHost === config.relayHost &&
-    req.serverId === config.serverId &&
-    req.token === token
+    req.serverId === config.serverId
   )
 }
 
@@ -252,6 +249,8 @@ export type RunOrcaCli = (args: readonly string[]) => Promise<{ stdout: string; 
 export type FetchLike = typeof globalThis.fetch
 
 export type WorkerOptions = {
+  /** Test transport for observing auth frames without opening a real socket. */
+  webSocketFactory?: WebSocketFactory
   /** Override for `orca` CLI invocations (unit tests). */
   runOrcaCli?: RunOrcaCli
   /** Override for HTTP fetch (unit tests). */
@@ -350,10 +349,10 @@ function publish(state: BridgeState): BridgeState {
 function statusBarTooltip(state: BridgeState): string {
   const locale = activeLocale(state.config)
   const label = statusLabel(state.status, locale)
-  if (state.status === 'connected' && state.latencyMs != null) {
-    return t(locale, 'statusBar.tooltipLatency', { label, ms: Math.round(state.latencyMs) })
-  }
-  return t(locale, 'statusBar.tooltip', { label })
+  const text = state.status === 'connected' && state.latencyMs != null
+    ? t(locale, 'statusBar.tooltipLatency', { label, ms: Math.round(state.latencyMs) })
+    : t(locale, 'statusBar.tooltip', { label })
+  return state.authenticated ? `${text} · ${state.authenticated.serverId}@${state.authenticated.relayHost}` : text
 }
 
 function formatStatusSummary(
@@ -431,11 +430,9 @@ function ensureBridge(): BridgeClient {
     bridge = new BridgeClient({
       config,
       token,
+      webSocketFactory: workerOptions.webSocketFactory,
       onStateChange: (state) => publish(state)
     })
-  } else {
-    bridge.updateConfig(config)
-    bridge.setToken(token)
   }
   return bridge
 }
@@ -1217,20 +1214,41 @@ async function fetchFleetSnapshot(gen: number): Promise<FleetResult> {
   }
 }
 
-async function loadPersistedSnapshot(orca: OrcaWorkerApi): Promise<{
+// Serialize configuration, credential migration and deletion across activation boundaries.
+// A rejected request must still allow later writes (in particular, clearToken) to run.
+let configWrites = Promise.resolve()
+function enqueueConfigWrite<T>(write: () => Promise<T>): Promise<T> {
+  const result = configWrites.then(write)
+  configWrites = result.then(() => {}, () => {})
+  return result
+}
+
+function readCredential(raw: string | null, target: string | null): string {
+  if (!raw || !target) return ''
+  try {
+    const record = JSON.parse(raw)
+    if (record?.target === target && validateToken(record.token)) return record.token
+  } catch {
+    // Malformed records never authorize a connection.
+  }
+  return ''
+}
+
+async function loadPersistedSnapshot(orca: OrcaWorkerApi, gen: number): Promise<{
   config: RelayConfig
   token: string
 }> {
   const suggested = suggestServerId(hostname())
-  let nextConfig = normalizeConfig({}, suggested)
-
   const stored = await orca.storage.get(STORAGE_KEYS.config)
-  if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
-    nextConfig = normalizeConfig(stored as Partial<RelayConfig>, suggested)
-  }
-
+  const saved = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {}
+  let nextConfig = normalizeConfig(saved as Partial<RelayConfig>, suggested)
+  const storedMode = saved.allowInsecureLoopback
+  const storedTarget = storedMode === undefined || typeof storedMode === 'boolean'
+    ? relayTarget(nextConfig) : null
+  let settingsRead = false
   try {
     const settings = await orca.settings.get()
+    settingsRead = settings.relayHost === undefined || typeof settings.relayHost === 'string'
     const patch: Partial<RelayConfig> = {}
     if (typeof settings.relayHost === 'string' && settings.relayHost.trim()) {
       patch.relayHost = settings.relayHost.trim()
@@ -1251,23 +1269,66 @@ async function loadPersistedSnapshot(orca: OrcaWorkerApi): Promise<{
     // settings may be unavailable
   }
 
-  const secret = await orca.secrets.get(SECRET_KEYS.token)
-  return {
-    config: nextConfig,
-    token: typeof secret === 'string' ? secret : ''
+  const target = relayTarget(nextConfig)
+  const raw = await orca.secrets.get(SECRET_KEYS.credential)
+  const legacy = await orca.secrets.get(SECRET_KEYS.legacyToken)
+  let savedToken = readCredential(raw, target)
+  if (validateToken(legacy) && !disposed && gen === activationGen) {
+    // Only storage records the previous transport mode. A settings-only target,
+    // conflicting authorities, or an existing credential cannot claim a legacy token.
+    await enqueueConfigWrite(async () => {
+      if (raw == null && settingsRead && storedTarget && storedTarget === target) {
+        await orca.secrets.set(SECRET_KEYS.credential, JSON.stringify({ target, token: legacy }))
+        savedToken = legacy
+      }
+      // Retire ambiguous secrets too, before a later save can make them look trustworthy.
+      try {
+        await orca.secrets.delete(SECRET_KEYS.legacyToken)
+      } catch {
+        await orca.secrets.set(SECRET_KEYS.legacyToken, '{}')
+      }
+    }).catch(() => {
+      throw new Error(t(activeLocale(nextConfig), 'worker.saveFailed'))
+    })
   }
+  return { config: nextConfig, token: savedToken }
 }
 
-async function persistConfig(orca: OrcaWorkerApi): Promise<void> {
-  const toStore: RelayConfig = { ...config }
-  await orca.storage.set(STORAGE_KEYS.config, toStore)
+/** The secret is the final write. An interrupted save can never authorize a different target. */
+async function persistConfig(orca: OrcaWorkerApi, next: RelayConfig, saveSettings: boolean, credential?: string) {
+  const undo: Array<() => Promise<void>> = []
   try {
-    await orca.settings.set('relayHost', config.relayHost)
-    await orca.settings.set('serverId', config.serverId)
-    await orca.settings.set('localOrcaPort', config.localOrcaPort)
-    await orca.settings.set('autoConnect', config.autoConnect)
+    if (saveSettings) {
+      const previous = await orca.storage.get(STORAGE_KEYS.config)
+      const settings = await orca.settings.get()
+      await orca.storage.set(STORAGE_KEYS.config, next)
+      undo.push(() => previous == null
+        ? orca.storage.delete(STORAGE_KEYS.config)
+        : orca.storage.set(STORAGE_KEYS.config, previous))
+      for (const key of ['relayHost', 'serverId', 'localOrcaPort', 'autoConnect'] as const) {
+        const value = settings[key] ?? config[key]
+        if (settings[key] === next[key]) continue
+        await orca.settings.set(key, next[key])
+        undo.push(() => orca.settings.set(key, value))
+      }
+    }
+    if (credential) {
+      const target = relayTarget(next)
+      await orca.secrets.set(SECRET_KEYS.credential, JSON.stringify({ target, token: credential }))
+    } else if (credential === '') {
+      await orca.secrets.delete(SECRET_KEYS.credential)
+    }
   } catch {
-    // ignore settings write failures in tests
+    let restored = true
+    for (const rollback of undo.reverse()) {
+      try {
+        await rollback()
+      } catch {
+        restored = false
+      }
+    }
+    // Storage errors may include the rejected payload. Only expose fixed messages.
+    throw new Error(t(activeLocale(), restored ? 'worker.saveFailed' : 'worker.rollbackFailed'))
   }
 }
 
@@ -1665,7 +1726,7 @@ export default async function activate(
   disposed = false
 
   const [loaded, updateStore] = await Promise.all([
-    loadPersistedSnapshot(orca),
+    loadPersistedSnapshot(orca, gen),
     orca.storage.get(STORAGE_KEYS.updates).then(raw => restoreUpdates(raw)).catch(() => restoreUpdates(null))
   ])
   // Fence: deactivate() during pending persistence must leave ZERO registrations / sockets.
@@ -1680,92 +1741,126 @@ export default async function activate(
 
   orca.commands.register('orca-tunnel.openPanel', async () => openStatusPanel(runCli))
   orca.commands.register('orca-tunnel.connect', async () => {
-    const state = await ensureBridge().connect()
-    publish(state)
+    await ensureBridge().connect()
+    publish(currentState())
     return commandStatusText()
   })
   orca.commands.register('orca-tunnel.disconnect', async () => {
-    const state = await ensureBridge().disconnect()
-    publish(state)
+    await ensureBridge().disconnect()
+    publish(currentState())
     return commandStatusText()
   })
   orca.commands.register('orca-tunnel.reconnect', async () => {
-    const state = await ensureBridge().reconnect()
-    publish(state)
+    await ensureBridge().reconnect()
+    publish(currentState())
     return commandStatusText()
   })
 
   orca.panels.handle('orcaTunnel.getState', async () => currentState())
   updates = registerUpdates(orca, gen, updateStore)
 
-  orca.panels.handle('orcaTunnel.saveConfig', async (input) => {
-    const prev = {
-      relayHost: config.relayHost,
-      serverId: config.serverId,
-      localOrcaPort: config.localOrcaPort,
-      allowInsecureLoopback: Boolean(config.allowInsecureLoopback)
-    }
-    config = normalizeConfig({ ...config, ...(input ?? {}) }, config.serverId)
-    if (
-      config.relayHost !== prev.relayHost ||
-      config.serverId !== prev.serverId ||
-      config.localOrcaPort !== prev.localOrcaPort ||
-      Boolean(config.allowInsecureLoopback) !== prev.allowInsecureLoopback
-    ) {
-      invalidateFleetState()
-    }
-    if (config.relayHost !== prev.relayHost || config.serverId !== prev.serverId) {
-      invalidatePairingContext()
-    }
-    await persistConfig(orca)
-    ensureBridge().updateConfig(config)
-    return publish(currentState())
-  })
-
-  orca.panels.handle('orcaTunnel.setToken', async ({ token: next }) => {
-    if (!validateToken(next)) {
-      const err = new Error(t(activeLocale(), 'worker.invalidToken')) as Error & {
-        code?: string
-      }
-      err.code = 'invalid_params'
-      throw err
-    }
-    token = next
-    invalidateFleetState()
-    invalidatePairingContext()
-    await orca.secrets.set(SECRET_KEYS.token, token)
-    ensureBridge().setToken(token)
-    return publish(currentState())
-  })
-
-  orca.panels.handle('orcaTunnel.clearToken', async () => {
+  let credentialEpoch = 0
+  function revokeCredential() {
     token = ''
     invalidateFleetState()
     invalidatePairingContext()
-    await orca.secrets.delete(SECRET_KEYS.token)
-    ensureBridge().setToken('')
-    return publish(currentState())
+    bridge?.setToken('')
+  }
+
+  function save(input: Partial<RelayConfig> & { token?: string }, tokenOnly = false) {
+    const { token: offered, ...patch } = input
+    const draft = normalizeConfig({ ...config, ...patch }, config.serverId)
+    const submittedTarget = relayTarget(draft)
+    if (patch.relayHost && !draft.relayHost) {
+      return Promise.reject(new Error(t(activeLocale(), 'fleet.errInvalidUrl')))
+    }
+    // Stop even if another write is still pending. Its completion cannot re-enable the bridge.
+    const pause = !tokenOnly && offered === undefined && submittedTarget !== relayTarget(config)
+    if (pause) {
+      credentialEpoch++
+      revokeCredential()
+    }
+    const epoch = credentialEpoch
+    return enqueueConfigWrite(async () => {
+      const previous = config
+      const next = normalizeConfig({ ...previous, ...patch }, previous.serverId)
+      const target = relayTarget(next)
+      const changed = target !== relayTarget(previous)
+      if (tokenOnly || offered !== undefined) {
+        if (!validateToken(offered)) {
+          throw Object.assign(new Error(t(activeLocale(), 'worker.invalidToken')), { code: 'invalid_params' })
+        }
+        if (!target || submittedTarget !== target) {
+          throw new Error(t(activeLocale(), 'worker.configureFirst'))
+        }
+      }
+
+      const credential = offered ?? (changed || pause ? '' : undefined)
+      // A preceding queued save may itself have changed the target.
+      if (changed && !offered && !pause) revokeCredential()
+      try {
+        await persistConfig(orca, next, !tokenOnly, credential)
+      } catch (error) {
+        if (credential === '') {
+          // Roll back from the last durable pair, never from an earlier queued draft.
+          const saved = await orca.secrets.get(SECRET_KEYS.credential).catch(() => null)
+          if (epoch === credentialEpoch && !disposed && gen === activationGen) {
+            token = readCredential(saved, relayTarget(previous))
+            bridge?.updateConfig(previous, token)
+          }
+        }
+        throw error
+      }
+
+      config = next
+      if (disposed || gen !== activationGen) return currentState()
+      if (credential !== undefined && epoch === credentialEpoch) token = credential
+
+      const identityChanged = next.relayHost !== previous.relayHost ||
+        next.serverId !== previous.serverId || credential !== undefined
+      if (identityChanged || next.localOrcaPort !== previous.localOrcaPort ||
+          next.allowInsecureLoopback !== previous.allowInsecureLoopback) invalidateFleetState()
+      if (identityChanged) invalidatePairingContext()
+      ensureBridge().updateConfig(config, token)
+      return currentState()
+    })
+  }
+
+  orca.panels.handle('orcaTunnel.saveConfig', input => save(input ?? {}))
+  orca.panels.handle('orcaTunnel.setToken', ({ token }) => save({ token }, true))
+
+  orca.panels.handle('orcaTunnel.clearToken', () => {
+    credentialEpoch++
+    revokeCredential()
+    return enqueueConfigWrite(async () => {
+      try {
+        await orca.secrets.delete(SECRET_KEYS.credential)
+      } catch {
+        // If deletion alone is unavailable, prevent auto-connect on the next activation too.
+        await orca.secrets.set(SECRET_KEYS.credential, '{}').catch(() => {})
+        throw new Error(t(activeLocale(), 'worker.clearFailed'))
+      }
+      return currentState()
+    })
   })
 
   orca.panels.handle('orcaTunnel.connect', async () => {
-    const state = await ensureBridge().connect()
-    return publish(state)
+    await ensureBridge().connect()
+    return publish(currentState())
   })
 
   orca.panels.handle('orcaTunnel.disconnect', async () => {
-    const state = await ensureBridge().disconnect()
-    return publish(state)
+    await ensureBridge().disconnect()
+    return publish(currentState())
   })
 
   orca.panels.handle('orcaTunnel.reconnect', async () => {
-    const state = await ensureBridge().reconnect()
-    return publish(state)
+    await ensureBridge().reconnect()
+    return publish(currentState())
   })
 
   orca.panels.handle('orcaTunnel.ping', async () => {
-    ensureBridge().ping()
-    // Give a brief moment for pong on a live connection
-    await new Promise((r) => setTimeout(r, 50))
+    await ensureBridge().ping(3000)
     return publish(currentState())
   })
 
@@ -1964,9 +2059,9 @@ export default async function activate(
       if (disposed || gen !== activationGen) return
       void ensureBridge()
         .connect()
-        .then((state) => {
+        .then(() => {
           if (disposed || gen !== activationGen) return
-          publish(state)
+          publish(currentState())
         })
         .catch(() => {
           /* logged via bridge */
@@ -1985,6 +2080,7 @@ export function deactivate(): Promise<void> {
 
 async function stopWorker(): Promise<void> {
   invalidatePairingContext()
+  token = ''
   const pendingWrites = updates?.stop()
   updates = null
   invalidateFleetState()
@@ -1997,6 +2093,6 @@ async function stopWorker(): Promise<void> {
     lastState = null
     cachedPluginKey = null
   } finally {
-    await pendingWrites
+    await Promise.all([pendingWrites, configWrites])
   }
 }

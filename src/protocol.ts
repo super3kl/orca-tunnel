@@ -155,6 +155,8 @@ export type LogEntry = {
 
 export type BridgeState = {
   status: BridgeStatus
+  /** Captured at auth_ok. Drafts and subsequent saves cannot rename this connection. */
+  authenticated?: Pick<RelayConfig, 'relayHost' | 'serverId'> | null
   config: RelayConfig
   hasToken: boolean
   /** Non-sensitive generation bumped on saveConfig / setToken / clearToken. */
@@ -243,7 +245,8 @@ export const STORAGE_KEYS = {
 } as const
 
 export const SECRET_KEYS = {
-  token: 'orcaTunnel.token'
+  legacyToken: 'orcaTunnel.token',
+  credential: 'orcaTunnel.relayCredential.v1'
 } as const
 
 const DNS_LABEL = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/
@@ -412,6 +415,12 @@ export function clientEndpointFor(config: Pick<RelayConfig, 'relayHost' | 'serve
   const auth = parseRelayAuthority(config.relayHost)
   if (!auth.ok || !validateServerId(config.serverId)) return null
   return `wss://${auth.host}/s/${config.serverId}`
+}
+
+/** WebSocket and HTTP share this canonical authority, effective port and TLS mode. */
+export function relayTarget(config: Pick<RelayConfig, 'relayHost' | 'allowInsecureLoopback'>): string | null {
+  if (!parseRelayAuthority(config.relayHost).ok) return null
+  return new URL(fleetApiUrlFor(config)).origin
 }
 
 export function bridgeUrlFor(config: RelayConfig): string {
@@ -723,7 +732,7 @@ declare module 'orca' {
     'orcaTunnel.checkUpdates': { output: UpdateView }
     'orcaTunnel.setUpdatePrefs': { input: Partial<UpdatePrefs>; output: UpdateView }
     'orcaTunnel.saveConfig': {
-      input: Partial<RelayConfig>
+      input: Partial<RelayConfig> & { token?: string }
       output: BridgeState
     }
     'orcaTunnel.setToken': {

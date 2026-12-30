@@ -1,4 +1,5 @@
 import http from 'node:http'
+import { mock } from 'node:test'
 import type { JsonValue } from 'orca'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 // @ts-expect-error no local typings for ws wrapper
@@ -22,6 +23,8 @@ import {
   localizeBridgeState,
   normalizeConfig,
   parseRelayAuthority,
+  relayTarget,
+  SECRET_KEYS,
   PLUGIN_ID,
   PLUGIN_VERSION
 } from './protocol.ts'
@@ -186,11 +189,16 @@ test('worker getState / saveConfig / setToken never returns the token', async ()
     assert.equal(state0.hasToken, false)
     assert.equal('token' in state0, false)
 
+    await assert.rejects(worker.request('orcaTunnel.setToken', { token: TOKEN }))
+    await worker.request('orcaTunnel.saveConfig', { relayHost: '127.0.0.1:9' })
     await worker.request('orcaTunnel.setToken', { token: TOKEN })
     const state1 = await worker.request('orcaTunnel.getState')
     assert.equal(state1.hasToken, true)
     assert.equal(JSON.stringify(state1).includes(TOKEN), false)
-    assert.equal(host.data().secrets['orcaTunnel.token'], TOKEN)
+    assert.deepEqual(JSON.parse(String(host.data().secrets[SECRET_KEYS.credential])), {
+      target: 'https://127.0.0.1:9', token: TOKEN
+    })
+    assert.ok(!JSON.stringify([host.data().settings, host.data().storage, worker.posts]).includes(TOKEN))
 
     const saved = await worker.request('orcaTunnel.saveConfig', {
       relayHost: '127.0.0.1:9',
@@ -204,6 +212,452 @@ test('worker getState / saveConfig / setToken never returns the token', async ()
     assert.equal(cmd, 'Disconnected')
   } finally {
     await worker.deactivate()
+  }
+})
+
+const ROTATED = 'rotated-test-credential'
+const NEW_TOKEN = 'new-relay-test-credential'
+
+function recordingRelay() {
+  const auth: Array<{ url: string; serverId: string; token: string }> = []
+  const pings: number[] = []
+  const sockets: WebSocketLike[] = []
+  const closed: WebSocketLike[] = []
+  const webSocketFactory = (url: string) => {
+    const ws: WebSocketLike = {
+      readyState: 1, binaryType: '', onopen: null, onclose: null, onerror: null, onmessage: null,
+      send(data) {
+        if (typeof data === 'string') {
+          const frame = JSON.parse(data)
+          auth.push({ url, serverId: frame.serverId, token: frame.token })
+          ws.onmessage?.({ data: JSON.stringify({ type: 'auth_ok', v: 1 }) })
+        } else {
+          const { header } = decodeEnvelope(data)
+          if (header.type === 'ping') pings.push(header.ts!)
+        }
+      },
+      close() { closed.push(ws) }
+    }
+    sockets.push(ws)
+    queueMicrotask(() => ws.onopen?.({}))
+    return ws
+  }
+  function pong(ts?: number) {
+    sockets.at(-1)?.onmessage?.({ data: encodeEnvelope({ v: 1, type: 'pong', ts }) })
+  }
+  return { auth, pings, sockets, closed, webSocketFactory, pong }
+}
+
+test('legacy credential migration needs a trusted stored target and no conflict, even after reload', async () => {
+  const old = 'old.example.com'
+  for (const [stored, settings, trusted] of [
+    [old, 'OLD.EXAMPLE.COM:443', true], [old, '', true],
+    [old, 'new.example.com', false], [old, old + ':8443', false],
+    ['', old, false], ['', '', false], ['bad/path', old, false]
+  ] as const) {
+    const relay = recordingRelay()
+    setWorkerOptions({ webSocketFactory: relay.webSocketFactory })
+    const host = mockHost({
+      storage: { 'orcaTunnel.config': { relayHost: stored, serverId: SERVER_ID, autoConnect: true } },
+      settings: { relayHost: settings }, secrets: { [SECRET_KEYS.legacyToken]: TOKEN }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      const state = await worker.request('orcaTunnel.getState')
+      assert.equal(state.hasToken, trusted)
+      assert.equal(host.data().secrets[SECRET_KEYS.legacyToken], undefined)
+      assert.equal(relay.auth.length, trusted ? 1 : 0)
+      if (trusted) {
+        assert.deepEqual(JSON.parse(String(host.data().secrets[SECRET_KEYS.credential])),
+          { target: 'https://' + old, token: TOKEN })
+      } else {
+        await worker.request('orcaTunnel.saveConfig', { relayHost: old })
+      }
+    } finally {
+      await worker.deactivate()
+    }
+    setWorkerOptions({ webSocketFactory: relay.webSocketFactory })
+    const reloaded = await mountWorker(main, { host })
+    try {
+      assert.equal((await reloaded.request('orcaTunnel.getState')).hasToken, trusted)
+      assert.equal(relay.auth.length, trusted ? 2 : 0)
+    } finally {
+      await reloaded.deactivate()
+    }
+  }
+})
+
+test('a bound secret cannot migrate again on a settings override or a persisted transport change', async () => {
+  for (const [relayHost, allowInsecureLoopback] of [
+    ['localhost:8443', false], ['localhost', true], ['other.example.com', false]
+  ] as const) {
+    const relay = recordingRelay()
+    setWorkerOptions({ webSocketFactory: relay.webSocketFactory })
+    const host = mockHost({
+      storage: { 'orcaTunnel.config': { relayHost: 'localhost', allowInsecureLoopback, autoConnect: true } },
+      settings: { relayHost },
+      secrets: {
+        [SECRET_KEYS.credential]: JSON.stringify({ target: 'https://localhost', token: TOKEN }),
+        [SECRET_KEYS.legacyToken]: ROTATED
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      assert.equal((await worker.request('orcaTunnel.getState')).hasToken, false)
+      assert.equal((await worker.request('orcaTunnel.fetchFleet')).ok, false)
+      assert.equal(relay.sockets.length, 0)
+      assert.equal(host.data().secrets[SECRET_KEYS.legacyToken], undefined)
+    } finally {
+      await worker.deactivate()
+    }
+  }
+})
+
+test('an uncredentialed switch stops immediately behind a pending write and rejects a stale token submit', async () => {
+  const relay = recordingRelay()
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  setWorkerOptions({ webSocketFactory: relay.webSocketFactory })
+  const host = mockHost({
+    storage: { 'orcaTunnel.config': { relayHost: 'a.example.com', serverId: SERVER_ID } },
+    secrets: { [SECRET_KEYS.credential]: JSON.stringify({ target: 'https://a.example.com', token: TOKEN }) },
+    results: { 'secrets.set': async () => { await gate; return { ok: true } } }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.connect')
+    const rotation = worker.request('orcaTunnel.setToken', { token: ROTATED })
+    await waitFor(() => host.callsOf('secrets.set').length === 1)
+    const switching = worker.request('orcaTunnel.saveConfig', { relayHost: 'b.example.com' })
+    const stale = assert.rejects(worker.request('orcaTunnel.setToken', { token: NEW_TOKEN }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(relay.closed.length, 1)
+    release()
+    await Promise.all([rotation, switching, stale])
+    const state = await worker.request('orcaTunnel.getState')
+    assert.equal(state.config.relayHost, 'b.example.com')
+    assert.equal(state.hasToken, false)
+    assert.equal(state.status, 'stopped')
+    assert.equal(relay.auth.length, 1)
+    assert.equal(host.callsOf('secrets.set').length, 1)
+  } finally {
+    release()
+    await worker.deactivate()
+  }
+})
+
+test('target changes revoke credentials across ports, TLS mode, Fleet and Diagnose while disconnected', async () => {
+  assert.equal(relayTarget({ relayHost: '[0:0:0:0:0:0:0:1]:443' }), 'https://[::1]')
+  const relay = recordingRelay()
+  const requests: string[] = []
+  setWorkerOptions({
+    webSocketFactory: relay.webSocketFactory,
+    fetchImpl: async url => { requests.push(String(url)); return Response.json({}) }
+  })
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.saveConfig', { relayHost: 'localhost', token: TOKEN })
+    const equivalent = await worker.request('orcaTunnel.saveConfig', { relayHost: 'LOCALHOST:443' })
+    assert.equal(equivalent.hasToken, true)
+    for (const patch of [
+      { relayHost: 'localhost:8443' }, { allowInsecureLoopback: true }, { relayHost: 'new.example.com' }
+    ]) {
+      await worker.request('orcaTunnel.setToken', { token: ROTATED })
+      const state = await worker.request('orcaTunnel.saveConfig', patch)
+      assert.equal(state.hasToken, false)
+      assert.equal(state.status, 'stopped')
+      assert.equal(host.data().secrets[SECRET_KEYS.credential], undefined)
+      assert.equal((await worker.request('orcaTunnel.fetchFleet')).ok, false)
+      const report = await worker.request('orcaTunnel.diagnose')
+      assert.equal(report.items.find(i => i.id === 'auth')?.status, 'skip')
+      assert.equal((await worker.request('orcaTunnel.connect')).lastErrorCode, 'bridge.errMissingToken')
+      assert.deepEqual(relay.sockets, [])
+      assert.deepEqual(requests, [])
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('active identity, token rotation and joint target save each authenticate the exact committed pair', async () => {
+  const relay = recordingRelay()
+  const requests: Array<[string, string | null]> = []
+  setWorkerOptions({
+    webSocketFactory: relay.webSocketFactory,
+    fetchImpl: async (url, init) => {
+      requests.push([String(url), new Headers(init?.headers).get('authorization')])
+      return Response.json({ ok: true, serverTime: 1, uptimeMs: 1, servers: [] })
+    }
+  })
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+  try {
+    const a = 'a.example.com'
+    const b = 'b.example.com'
+    await worker.request('orcaTunnel.saveConfig', { relayHost: a, serverId: 'node-a', token: TOKEN })
+    await worker.request('orcaTunnel.connect')
+    await worker.request('orcaTunnel.saveConfig', { serverId: 'node-b' })
+    const renamed = await worker.request('orcaTunnel.getState')
+    assert.deepEqual(renamed.authenticated, { serverId: 'node-b', relayHost: a })
+    assert.match(JSON.stringify(host.callsOf('statusBar.update').at(-1)), /node-b@a\.example\.com/)
+    await worker.request('orcaTunnel.setToken', { token: ROTATED })
+    await worker.request('orcaTunnel.saveConfig', { relayHost: b, token: NEW_TOKEN })
+    const live = await worker.request('orcaTunnel.getState')
+    assert.equal(live.status, 'connected')
+    assert.equal(live.clientEndpoint, 'wss://b.example.com/s/node-b')
+    assert.equal(relay.closed.length, 3)
+    assert.deepEqual(relay.auth, [
+      { url: 'wss://a.example.com/_bridge', serverId: 'node-a', token: TOKEN },
+      { url: 'wss://a.example.com/_bridge', serverId: 'node-b', token: TOKEN },
+      { url: 'wss://a.example.com/_bridge', serverId: 'node-b', token: ROTATED },
+      { url: 'wss://b.example.com/_bridge', serverId: 'node-b', token: NEW_TOKEN }
+    ])
+    assert.equal((await worker.request('orcaTunnel.fetchFleet')).ok, true)
+    await worker.request('orcaTunnel.diagnose')
+    assert.deepEqual(requests, [
+      ['https://b.example.com/api/servers', 'Bearer ' + NEW_TOKEN],
+      ['https://b.example.com/health', null],
+      ['https://b.example.com/api/servers', 'Bearer ' + NEW_TOKEN]
+    ])
+    const stopped = await worker.request('orcaTunnel.saveConfig', { relayHost: a })
+    assert.equal(stopped.status, 'stopped')
+    assert.equal(stopped.hasToken, false)
+    assert.equal(stopped.authenticated, null)
+    assert.equal(relay.closed.length, 4)
+    await worker.request('orcaTunnel.fetchFleet')
+    await worker.request('orcaTunnel.diagnose')
+    assert.equal(requests.length, 3)
+    assert.equal(relay.sockets.length, 4)
+    for (const post of worker.posts) {
+      if (post.event !== 'orcaTunnel.state') continue
+      const state = post.payload as import('./protocol.ts').BridgeState
+      if (state.status !== 'connected') continue
+      assert.equal(state.hasToken, true)
+      assert.equal(state.authenticated?.serverId, state.config.serverId)
+      assert.equal(state.authenticated?.relayHost, state.config.relayHost)
+    }
+    const publicData = JSON.stringify([worker.posts, host.data().settings, host.data().storage])
+    for (const secret of [TOKEN, ROTATED, NEW_TOKEN]) assert.ok(!publicData.includes(secret))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('failed configuration, settings and secret writes roll back without changing authorization', async () => {
+  for (const failed of ['storage.set', 'settings.set', 'secrets.set']) {
+    const config = normalizeConfig({ relayHost: 'old.example.com', serverId: SERVER_ID, locale: 'en' })
+    const bound = JSON.stringify({ target: relayTarget(config), token: TOKEN })
+    const host = mockHost({
+      storage: { 'orcaTunnel.config': config },
+      settings: { relayHost: config.relayHost, serverId: config.serverId },
+      secrets: { [SECRET_KEYS.credential]: bound },
+      results: {
+        [failed]: (args: { key: string }) => {
+          if (failed === 'settings.set' && args.key !== 'serverId') return { ok: true }
+          throw new Error('rejected: ' + NEW_TOKEN)
+        }
+      }
+    })
+    const relay = recordingRelay()
+    setWorkerOptions({ webSocketFactory: relay.webSocketFactory })
+    const worker = await mountWorker(main, { host })
+    try {
+      await assert.rejects(worker.request('orcaTunnel.saveConfig', {
+        relayHost: 'new.example.com', serverId: 'new-node',
+        ...(failed === 'storage.set' ? {} : { token: NEW_TOKEN })
+      }), err => err instanceof Error && /Could not save/.test(err.message) && !err.message.includes(NEW_TOKEN))
+      const state = await worker.request('orcaTunnel.getState')
+      assert.deepEqual(state.config, config)
+      assert.equal(state.hasToken, true)
+      assert.deepEqual(host.data().storage['orcaTunnel.config'], config)
+      assert.equal(host.data().settings.relayHost, config.relayHost)
+      assert.equal(host.data().secrets[SECRET_KEYS.credential], bound)
+      await worker.request('orcaTunnel.connect')
+      assert.deepEqual(relay.auth, [{ url: 'wss://old.example.com/_bridge', serverId: SERVER_ID, token: TOKEN }])
+    } finally {
+      await worker.deactivate()
+    }
+  }
+})
+
+test('clearing a token stops a live socket before deletion settles, including a failed delete', async () => {
+  for (const fail of [false, true]) {
+    const relay = recordingRelay()
+    setWorkerOptions({ webSocketFactory: relay.webSocketFactory, systemLocale: 'en' })
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const host = mockHost({ results: {
+      'secrets.delete': async () => {
+        assert.equal(relay.closed.length, 1)
+        await gate
+        if (fail) throw new Error(TOKEN)
+        return { ok: true }
+      }
+    } })
+    const worker = await mountWorker(main, { host })
+    try {
+      await worker.request('orcaTunnel.saveConfig', { relayHost: 'old.example.com', token: TOKEN })
+      await worker.request('orcaTunnel.connect')
+      const clearing = worker.request('orcaTunnel.clearToken')
+      await new Promise<void>(resolve => setImmediate(resolve))
+      assert.equal(relay.closed.length, 1)
+      assert.match(JSON.stringify(worker.posts.at(-1)), /"hasToken":false/)
+      release()
+      if (fail) await assert.rejects(clearing, /Bridge stopped/)
+      else await clearing
+      const state = await worker.request('orcaTunnel.getState')
+      assert.equal(state.status, 'stopped')
+      assert.equal(state.hasToken, false)
+      assert.equal(state.authenticated, null)
+      assert.equal((await worker.request('orcaTunnel.fetchFleet')).ok, false)
+      assert.equal(relay.auth.length, 1)
+      if (fail) assert.equal(host.data().secrets[SECRET_KEYS.credential], '{}')
+    } finally {
+      release()
+      await worker.deactivate()
+    }
+  }
+})
+
+test('clear invalidates a pending rotation and shutdown drains queued config writes without redial', async () => {
+  const relay = recordingRelay()
+  setWorkerOptions({ webSocketFactory: relay.webSocketFactory })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const writes: string[] = []
+  const host = mockHost({
+    storage: { 'orcaTunnel.config': { relayHost: 'old.example.com', serverId: SERVER_ID } },
+    secrets: { [SECRET_KEYS.credential]: JSON.stringify({ target: 'https://old.example.com', token: TOKEN }) },
+    results: {
+      'secrets.set': async () => { writes.push('rotate'); await gate; return { ok: true } },
+      'secrets.delete': () => { writes.push('clear'); return { ok: true } },
+      'storage.set': ({ value }: { value: { serverId: string } }) => {
+        writes.push(value.serverId)
+        return { ok: true }
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    await worker.request('orcaTunnel.connect')
+    const rotation = worker.request('orcaTunnel.setToken', { token: ROTATED })
+    await waitFor(() => writes.length === 1)
+    const change = worker.request('orcaTunnel.saveConfig', { serverId: 'new-node' })
+    const clear = worker.request('orcaTunnel.clearToken')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(relay.closed.length, 1)
+    let stopped = false
+    const stopping = workerDeactivate().then(() => { stopped = true })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(stopped, false)
+    assert.deepEqual(writes, ['rotate'])
+    release()
+    await stopping
+    assert.deepEqual(writes, ['rotate', 'new-node', 'clear'])
+    await Promise.all([rotation, change, clear])
+    assert.equal(relay.auth.length, 1)
+  } finally {
+    release()
+    await worker.deactivate()
+  }
+})
+
+test('single-flight latency waits for its timestamp across a heartbeat tick, expiry and teardown', async () => {
+  const relay = recordingRelay()
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 10_000 })
+  const client = new BridgeClient({
+    config: normalizeConfig({ relayHost: 'relay.example.com', heartbeatIntervalMs: 1000 }),
+    token: TOKEN, webSocketFactory: relay.webSocketFactory, monotonicNow: Date.now
+  })
+  try {
+    await client.connect()
+    mock.timers.tick(999)
+    const first = client.ping()
+    assert.equal(client.ping(), first)
+    mock.timers.tick(1)
+    assert.equal(client.getState().status, 'connected')
+    assert.equal(relay.pings.length, 1)
+    relay.pong(relay.pings[0]! - 1)
+    mock.timers.tick(119)
+    relay.pong(relay.pings[0])
+    assert.equal(await first, 120)
+    assert.equal(client.getState().latencyMs, 120)
+    const expired = client.ping(40)
+    mock.timers.tick(40)
+    assert.equal(await expired, null)
+    assert.equal(client.getState().latencyMs, null)
+    const fresh = client.ping()
+    relay.pong(relay.pings[1])
+    assert.equal(client.ping(), fresh)
+    mock.timers.tick(100)
+    relay.pong(relay.pings[2])
+    assert.equal(await fresh, 100)
+    mock.timers.tick(741)
+    const heartbeat = client.ping()
+    assert.equal(relay.pings.length, 4)
+    relay.pong()
+    assert.equal(await heartbeat, null)
+    assert.equal(client.getState().status, 'connected')
+    const cancelled = client.ping()
+    await client.disconnect()
+    assert.equal(await cancelled, null)
+    assert.equal(await client.ping(), null)
+  } finally {
+    await client.dispose()
+    mock.timers.reset()
+  }
+})
+
+test('worker ping waits for the real slow pong instead of returning the previous sample', async () => {
+  const relay = recordingRelay()
+  setWorkerOptions({ webSocketFactory: relay.webSocketFactory })
+  const worker = await mountWorker(main, { host: mockHost() })
+  try {
+    await worker.request('orcaTunnel.saveConfig', { relayHost: 'relay.example.com', token: TOKEN })
+    await worker.request('orcaTunnel.connect')
+    const a = worker.request('orcaTunnel.ping')
+    const b = worker.request('orcaTunnel.ping')
+    await waitFor(() => relay.pings.length > 0)
+    await new Promise(resolve => setTimeout(resolve, 120))
+    assert.equal(relay.pings.length, 1)
+    relay.pong(relay.pings[0])
+    const [first, second] = await Promise.all([a, b])
+    assert.ok(first.latencyMs != null && first.latencyMs >= 110)
+    assert.equal(first.latencyMs, second.latencyMs)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('desktop cap still jitters, same-target reconnect keeps authorization, and clearing cancels retries', async () => {
+  const relay = recordingRelay()
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const samples = [0, 0.5, 1]
+  const client = new BridgeClient({
+    config: normalizeConfig({ relayHost: 'relay.example.com' }), token: TOKEN,
+    webSocketFactory: relay.webSocketFactory, backoffBaseMs: 1000, backoffMaxMs: 1000,
+    random: () => samples.shift() ?? 0
+  })
+  try {
+    await client.connect()
+    for (const delay of [800, 900, 1000]) {
+      relay.sockets.at(-1)!.onclose!({ code: 1006, reason: 'offline' })
+      assert.match(client.getState().logs.at(-1)!.message, new RegExp(`in ${delay}ms`))
+      mock.timers.tick(delay)
+      await Promise.resolve()
+      assert.equal(client.getState().status, 'connected')
+    }
+    assert.equal(relay.auth.length, 4)
+    assert.ok(relay.auth.every(frame => frame.token === TOKEN))
+    relay.sockets.at(-1)!.onclose!({ code: 1006, reason: 'offline' })
+    client.setToken('')
+    mock.timers.tick(5000)
+    assert.equal(relay.sockets.length, 4)
+    assert.equal(client.getState().status, 'stopped')
+  } finally {
+    await client.dispose()
+    mock.timers.reset()
   }
 })
 
@@ -754,6 +1208,7 @@ test('diagnose treats relay 0.3.3 as compatible with desktop 0.3.5 and still war
     const worker = await mountWorker(main, { host })
     try {
       await worker.request('orcaTunnel.saveConfig', {
+        token: TOKEN,
         relayHost: '127.0.0.1',
         serverId: 'desk-1',
         allowInsecureLoopback: true,
@@ -1083,9 +1538,9 @@ test('relayHost switch resets PMTU streak and clears prior tip', async () => {
       autoConnect: false,
       heartbeatIntervalMs: 60_000,
       locale: 'en'
-    })
+    }, 'new-authorized-token-123')
     assert.equal(client.getState().lastErrorCode, null)
-    // updateConfig auto-redials the new host — one timeout there must not combine streaks.
+    // updateConfig with a new credential auto-redials the new host — one timeout there must not combine streaks.
     await waitFor(() => client.getState().status === 'reconnecting', 2000, 'new host timeout')
     assert.notEqual(client.getState().lastErrorCode, 'bridge.hintPmtuBlackhole')
     assert.equal(client.getState().lastErrorCode, 'bridge.errClosed')
@@ -1095,7 +1550,7 @@ test('relayHost switch resets PMTU streak and clears prior tip', async () => {
   }
 })
 
-test('relayHost switch mid-handshake closes old socket and autodials new host', async () => {
+test('relayHost switch mid-handshake closes old socket and waits for a new credential', async () => {
   const oldSockets: Array<{ readyState: number; closeCount: number }> = []
   const newSockets: Array<{ readyState: number }> = []
   const client = new BridgeClient({
@@ -1169,9 +1624,12 @@ test('relayHost switch mid-handshake closes old socket and autodials new host', 
     })
 
     await waitFor(() => oldSockets.every((s) => s.closeCount >= 1), 2000, 'old socket closed')
-    await waitFor(() => newSockets.length >= 1, 2000, 'new host autodial')
-    await waitFor(() => client.getState().status === 'connected', 2000, 'connected on new host')
     await connectPromise
+    assert.equal(newSockets.length, 0)
+    assert.equal(client.getState().status, 'stopped')
+    assert.equal(client.getState().hasToken, false)
+    client.setToken('new-authorized-token-123')
+    assert.equal((await client.connect()).status, 'connected')
     assert.equal(client.getState().lastErrorCode, null)
     assert.notEqual(client.getState().lastErrorCode, 'bridge.hintPmtuBlackhole')
     assert.ok(oldSockets.every((s) => s.readyState === 3))
@@ -2617,8 +3075,7 @@ test('updates are opt-in; Fleet refreshes are local to this relay and never chec
     assert.equal(initial.checkUpdates, false)
     assert.equal(initial.source, 'unavailable')
     assert.equal(urls.length, 0)
-    await worker.request('orcaTunnel.setToken', { token: TOKEN })
-    await worker.request('orcaTunnel.saveConfig', { relayHost: 'localhost:1' })
+    await worker.request('orcaTunnel.saveConfig', { relayHost: 'localhost:1', token: TOKEN })
     for (let i = 0; i < 3; i++) {
       await worker.request('orcaTunnel.fetchFleet')
       const view = await worker.request('orcaTunnel.getUpdates')
@@ -2627,7 +3084,7 @@ test('updates are opt-in; Fleet refreshes are local to this relay and never chec
       assert.deepEqual(view.versions, [])
     }
     assert.equal((await worker.request('orcaTunnel.setUpdatePrefs', { ignoredVersion: '0.3.9' })).ignoredVersion, null)
-    await worker.request('orcaTunnel.saveConfig', { relayHost: 'localhost:2' })
+    await worker.request('orcaTunnel.saveConfig', { relayHost: 'localhost:2', token: 'second-credential-123' })
     assert.equal((await worker.request('orcaTunnel.getUpdates')).source, 'unavailable')
     await worker.request('orcaTunnel.fetchFleet')
     assert.equal((await worker.request('orcaTunnel.getUpdates')).source, 'fleet')
@@ -2927,8 +3384,8 @@ test('v0.2 fetchFleet succeeds against live loopback relay and updates BridgeSta
       assert.equal(reply.type, 'auth_ok')
     }
 
-    await worker.request('orcaTunnel.setToken', { token: TOKEN })
     await worker.request('orcaTunnel.saveConfig', {
+      token: TOKEN,
       relayHost: `${addr.host}:${addr.port}`,
       serverId: 'node-a',
       allowInsecureLoopback: true
@@ -3014,8 +3471,8 @@ test('v0.2 fetchFleet refuses plaintext http:// for non-loopback hosts and enfor
   })
   const worker = await mountWorker(main, { host })
   try {
-    await worker.request('orcaTunnel.setToken', { token: TOKEN })
     await worker.request('orcaTunnel.saveConfig', {
+      token: TOKEN,
       relayHost: 'relay.example.com',
       serverId: 'desk-1',
       allowInsecureLoopback: true
@@ -3061,8 +3518,8 @@ test('v0.2 fetchFleet redacts secrets from errors, enforces timeout, and validat
   })
   const worker = await mountWorker(main, { host })
   try {
-    await worker.request('orcaTunnel.setToken', { token: TOKEN })
     await worker.request('orcaTunnel.saveConfig', {
+      token: TOKEN,
       relayHost: 'relay.example.com',
       serverId: 'desk-1',
       locale: 'en'
@@ -3111,8 +3568,8 @@ test('v0.2 fetchFleet gracefully degrades on v0.1 server 404 without breaking br
   })
   const worker = await mountWorker(main, { host })
   try {
-    await worker.request('orcaTunnel.setToken', { token: TOKEN })
     await worker.request('orcaTunnel.saveConfig', {
+      token: TOKEN,
       relayHost: 'relay.example.com',
       serverId: 'desk-1',
       locale: 'zh-CN'
@@ -3246,8 +3703,8 @@ test('v0.2 F1: fetchFleet enforces streaming 1 MiB cap and cancels oversized Rea
   })
   const worker = await mountWorker(main, { host })
   try {
-    await worker.request('orcaTunnel.setToken', { token: TOKEN })
     await worker.request('orcaTunnel.saveConfig', {
+      token: TOKEN,
       relayHost: 'relay.example.com',
       serverId: 'desk-1',
       locale: 'en'
@@ -3307,8 +3764,8 @@ test('v0.2 F2: fetchFleet isolates in-flight requests across host switch, clearT
   })
   const worker = await mountWorker(main, { host })
   try {
-    await worker.request('orcaTunnel.setToken', { token: TOKEN })
     await worker.request('orcaTunnel.saveConfig', {
+      token: TOKEN,
       relayHost: 'old.example.com',
       serverId: 'desk-1',
       locale: 'en'
@@ -3326,6 +3783,7 @@ test('v0.2 F2: fetchFleet isolates in-flight requests across host switch, clearT
     assert.equal((await worker.request('orcaTunnel.getState')).fleet, null)
 
     // Path 2: clearToken while request is in-flight
+    await worker.request('orcaTunnel.setToken', { token: 'new-target-secret-123' })
     const reqTok = worker.request('orcaTunnel.fetchFleet')
     await worker.request('orcaTunnel.clearToken')
     const pTok = pending.shift()!
@@ -3401,8 +3859,8 @@ test('v0.2 F3: non-2xx unfinished response body is cancelled and socket closes p
   })
   const worker = await mountWorker(main, { host })
   try {
-    await worker.request('orcaTunnel.setToken', { token: TOKEN })
     await worker.request('orcaTunnel.saveConfig', {
+      token: TOKEN,
       relayHost: `127.0.0.1:${addr.port}`,
       serverId: 'desk-1',
       allowInsecureLoopback: true,
@@ -3443,8 +3901,8 @@ test('v0.2 F4: cached fleet 401, pairing errors, and bridge connect errors trans
   })
   const worker = await mountWorker(main, { host })
   try {
-    await worker.request('orcaTunnel.setToken', { token: TOKEN })
     await worker.request('orcaTunnel.saveConfig', {
+      token: TOKEN,
       relayHost: 'relay.example.com',
       serverId: 'desk-1',
       locale: 'en'

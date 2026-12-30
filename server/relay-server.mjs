@@ -14,6 +14,7 @@ import {
   encodeEnvelope,
   makePongHeader,
   MAX_HEADER_BYTES,
+  MAX_PAYLOAD_BYTES,
   sanitizeCloseCode,
   truncateCloseReason,
   validateServerId,
@@ -110,6 +111,26 @@ function parseStrictNonNegInt(value) {
   return value
 }
 
+// Both entry points enforce the same v1 limits. Never log the raw input.
+function relayLimits(source, fromEnv, warn) {
+  function read(key, envKey, min, max, fallback) {
+    const name = fromEnv ? `ORCA_TUNNEL_${envKey}` : key
+    const value = source[name]
+    if (value === undefined) return fallback
+    const n = parseStrictNonNegInt(value)
+    if (n != null && n >= min && n <= max) return n
+    warn(`warn: invalid ${name} (expected ${min}..${max}), using ${fallback}`)
+    return fallback
+  }
+  return {
+    port: read('port', 'PORT', fromEnv ? 1 : 0, 65535, 8787),
+    maxConnectionsPerServer: read('maxConnectionsPerServer', 'MAX_CONNECTIONS_PER_SERVER', 1, 4096, 32),
+    maxPayloadBytes: read('maxPayloadBytes', 'MAX_PAYLOAD_BYTES', 1024, MAX_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES),
+    authTimeoutMs: read('authTimeoutMs', 'AUTH_TIMEOUT_MS', 100, MAX_TIMER_MS, 5000),
+    heartbeatMs: read('heartbeatMs', 'HEARTBEAT_MS', 1000, MAX_TIMER_MS, 20_000)
+  }
+}
+
 /**
  * Timer milliseconds: safe integer in [0, MAX_TIMER_MS], otherwise fallback.
  * @param {unknown} value
@@ -184,11 +205,6 @@ export function createRelayServer(options) {
     throw new Error('ORCA_TUNNEL_TOKEN is missing or invalid')
   }
   const bind = options.bind ?? '127.0.0.1'
-  const port = options.port ?? 8787
-  const maxConnectionsPerServer = options.maxConnectionsPerServer ?? 32
-  const maxPayloadBytes = options.maxPayloadBytes ?? 16 * 1024 * 1024
-  const authTimeoutMs = options.authTimeoutMs ?? 5000
-  const heartbeatMs = options.heartbeatMs ?? 20_000
   const clientHeartbeatMs = normalizeTimerMs(
     options.clientHeartbeatMs,
     DEFAULT_CLIENT_HEARTBEAT_MS
@@ -217,6 +233,9 @@ export function createRelayServer(options) {
       // ignore logger exceptions
     }
   }
+
+  const { port, maxConnectionsPerServer, maxPayloadBytes, authTimeoutMs, heartbeatMs } =
+    relayLimits(options, false, safeLog)
 
   /**
    * @typedef {{ platform?: 'darwin'|'linux'|'win32'|'other', version?: string, mode?: 'plugin'|'headless' }} BridgeMeta
@@ -1326,15 +1345,8 @@ export function readEnvConfig() {
   const token = process.env.ORCA_TUNNEL_TOKEN ?? ''
   return {
     bind: process.env.ORCA_TUNNEL_BIND ?? '127.0.0.1',
-    port: Number.parseInt(process.env.ORCA_TUNNEL_PORT ?? '8787', 10) || 8787,
     token,
-    maxConnectionsPerServer:
-      Number.parseInt(process.env.ORCA_TUNNEL_MAX_CONNECTIONS_PER_SERVER ?? '32', 10) || 32,
-    maxPayloadBytes:
-      Number.parseInt(process.env.ORCA_TUNNEL_MAX_PAYLOAD_BYTES ?? String(16 * 1024 * 1024), 10) ||
-      16 * 1024 * 1024,
-    authTimeoutMs: Number.parseInt(process.env.ORCA_TUNNEL_AUTH_TIMEOUT_MS ?? '5000', 10) || 5000,
-    heartbeatMs: Number.parseInt(process.env.ORCA_TUNNEL_HEARTBEAT_MS ?? '20000', 10) || 20_000,
+    ...relayLimits(process.env, true, (message) => console.error(`[orca-tunnel] ${message}`)),
     clientHeartbeatMs: normalizeTimerMs(
       process.env.ORCA_TUNNEL_CLIENT_HEARTBEAT_MS,
       DEFAULT_CLIENT_HEARTBEAT_MS
